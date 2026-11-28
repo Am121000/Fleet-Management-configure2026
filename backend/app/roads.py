@@ -65,6 +65,17 @@ class RoadNetwork:
                 for cell in self._cells(ax, ay, bx, by):
                     self.grid.setdefault(cell, []).append(si)
         self.center_dist = [math.hypot(x, y) for x, y in self.node_xy]
+        nbrs: List[set] = [set() for _ in self.adj]
+        for a, edges in enumerate(self.adj):
+            for e in edges:
+                nbrs[a].add(e[0])
+                nbrs[e[0]].add(a)
+        self._junction_grid: Dict[Tuple[int, int], List[int]] = {}
+        for i, ns in enumerate(nbrs):
+            if len(ns) >= 3:                                   # three or more directions meet: a junction
+                x, y = self.node_xy[i]
+                self._junction_grid.setdefault((int(x // CELL_M), int(y // CELL_M)), []).append(i)
+        self._start_cache: Dict[float, List[int]] = {}
         self._drive_nodes: Optional[List[int]] = None
         self._node_grid: Dict[Tuple[int, int], List[int]] = {}
         for i, (x, y) in enumerate(self.node_xy):
@@ -110,6 +121,25 @@ class RoadNetwork:
         w = self.ways[best]
         return {"name": w["name"], "limit": w["limit"], "cls": w["cls"], "explicit": w["explicit"],
                 "distance_m": round(best_d, 1)}
+
+    def junction_near(self, lat: float, lon: float, radius_m: float = 45.0) -> bool:
+        """True if a junction (3+ road directions) is within radius_m of the point."""
+        x, y = self.to_xy(lat, lon)
+        cx, cy = int(x // CELL_M), int(y // CELL_M)
+        r2 = radius_m * radius_m
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for i in self._junction_grid.get((cx + dx, cy + dy), ()):
+                    nx, ny = self.node_xy[i]
+                    if (nx - x) ** 2 + (ny - y) ** 2 <= r2:
+                        return True
+        return False
+
+    def start_nodes(self, max_center_m: float) -> List[int]:
+        """Drivable nodes within max_center_m of the centre (cached; used to place many vehicles quickly)."""
+        if max_center_m not in self._start_cache:
+            self._start_cache[max_center_m] = [n for n in self.drive_nodes() if self.center_dist[n] < max_center_m]
+        return self._start_cache[max_center_m]
 
     # -- driving graph for the simulator ---------------------------------------------
     def drive_nodes(self) -> List[int]:

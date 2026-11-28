@@ -5,14 +5,22 @@ import bisect
 import json
 import sqlite3
 import threading
+import time
 from typing import List, Optional
 
 
 class Store:
-    def __init__(self, path: str):
+    def __init__(self, path: str, telemetry_every_s: float = 0.0, forecast_every_s: float = 0.0):
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.Lock()
+        # Telemetry and forecast rows are buffered and written in batches (fast at scale); reads flush first.
+        self.tel_every, self.fc_every = telemetry_every_s, forecast_every_s
+        self._tel: list = []
+        self._fc: list = []
+        self._last_tel: dict = {}
+        self._last_fc: dict = {}
+        self._last_flush = time.time()
         with self.lock:
             self.db.executescript("""
             CREATE TABLE IF NOT EXISTS telemetry(
@@ -27,7 +35,68 @@ class Store:
               id INTEGER PRIMARY KEY AUTOINCREMENT, device TEXT, ts REAL, risk REAL, risk_pred REAL,
               temp REAL, temp_eta REAL, fuel REAL, fuel_min REAL);
             CREATE INDEX IF NOT EXISTS ix_fc_dev_ts ON forecast_log(device, ts);
+            CREATE TABLE IF NOT EXISTS custom_zones(id TEXT PRIMARY KEY, name TEXT, kind TEXT, spec TEXT, created REAL);
             """)
+
+    # -- buffered writes -----------------------------------------------------------------
+    def buffer_telemetry(self, ev: dict, risk: float) -> None:
+        d, ts = ev["deviceId"], ev["ts"]
+        if ts - self._last_tel.get(d, -1e18) < self.tel_every:
+            return
+        self._last_tel[d] = ts
+        with self.lock:
+            self._tel.append((d, ts, ev["lat"], ev["lon"], ev["speed"], ev["temp"], ev["fuel"], int(ev["ignition"]), risk))
+            self._maybe_flush_locked()
+
+    def buffer_forecast(self, device: str, ts: float, risk: float, risk_pred: float, temp: Optional[float],
+                        temp_eta: Optional[float], fuel: Optional[float], fuel_min: Optional[float]) -> None:
+        if ts - self._last_fc.get(device, -1e18) < self.fc_every:
+            return
+        self._last_fc[device] = ts
+        with self.lock:
+            self._fc.append((device, ts, risk, risk_pred, temp, temp_eta, fuel, fuel_min))
+            self._maybe_flush_locked()
+
+    def _maybe_flush_locked(self) -> None:
+        if len(self._tel) + len(self._fc) >= 1000 or time.time() - self._last_flush >= 1.0:
+            self._flush_locked()
+
+    def _flush_locked(self) -> None:
+        if self._tel:
+            self.db.executemany("INSERT INTO telemetry(device,ts,lat,lon,speed,temp,fuel,ignition,risk) VALUES(?,?,?,?,?,?,?,?,?)", self._tel)
+            self._tel = []
+        if self._fc:
+            self.db.executemany("INSERT INTO forecast_log(device,ts,risk,risk_pred,temp,temp_eta,fuel,fuel_min) VALUES(?,?,?,?,?,?,?,?)", self._fc)
+            self._fc = []
+        self.db.commit()
+        self._last_flush = time.time()
+
+    def flush(self) -> None:
+        with self.lock:
+            self._flush_locked()
+
+    def critical_devices(self, since: float) -> int:
+        self.flush()
+        with self.lock:
+            return self.db.execute("SELECT COUNT(DISTINCT device) n FROM incidents WHERE severity='critical' AND ts>=?",
+                                   (since,)).fetchone()["n"]
+
+    # -- custom geofences ------------------------------------------------------------------
+    def add_zone(self, z: dict) -> None:
+        with self.lock:
+            self.db.execute("INSERT OR REPLACE INTO custom_zones(id,name,kind,spec,created) VALUES(?,?,?,?,?)",
+                            (z["id"], z["name"], z["kind"], json.dumps(z), time.time()))
+            self.db.commit()
+
+    def delete_zone(self, zone_id: str) -> bool:
+        with self.lock:
+            cur = self.db.execute("DELETE FROM custom_zones WHERE id=?", (zone_id,))
+            self.db.commit()
+            return cur.rowcount > 0
+
+    def list_zones(self) -> List[dict]:
+        with self.lock:
+            return [json.loads(r["spec"]) for r in self.db.execute("SELECT spec FROM custom_zones ORDER BY created").fetchall()]
 
     def add_telemetry(self, ev: dict, risk: float):
         with self.lock:
@@ -54,6 +123,7 @@ class Store:
 
     def incidents(self, limit: int = 100, severity: Optional[str] = None, type_: Optional[str] = None,
                   device: Optional[str] = None, since: Optional[float] = None) -> List[dict]:
+        self.flush()
         q, args = "SELECT * FROM incidents WHERE 1=1", []
         if severity:
             q += " AND severity=?"; args.append(severity)
@@ -68,6 +138,7 @@ class Store:
             return [self._inc(r) for r in self.db.execute(q, args).fetchall()]
 
     def count_by_type(self, since: float) -> dict:
+        self.flush()
         with self.lock:
             rows = self.db.execute(
                 "SELECT type, severity, COUNT(*) n FROM incidents WHERE ts>=? AND severity!='info' GROUP BY type, severity",
@@ -78,6 +149,7 @@ class Store:
         return out
 
     def trail(self, device: str, limit: int = 120) -> List[dict]:
+        self.flush()
         with self.lock:
             rows = self.db.execute(
                 "SELECT ts,lat,lon,speed,temp,risk FROM telemetry WHERE device=? ORDER BY ts DESC LIMIT ?",
@@ -94,11 +166,13 @@ class Store:
             self.db.commit()
 
     def timeline(self) -> Optional[dict]:
+        self.flush()
         with self.lock:
             r = self.db.execute("SELECT MIN(ts) a, MAX(ts) b FROM telemetry").fetchone()
         return {"start": r["a"], "end": r["b"]} if r and r["a"] is not None else None
 
     def replay(self, ts: float, devices: List[str], window_s: float = 60.0) -> dict:
+        self.flush()
         """Fleet state as it was at `ts`: last telemetry at or before ts, plus the forecast we had then."""
         vehicles = []
         with self.lock:
@@ -121,6 +195,7 @@ class Store:
         return {"ts": ts, "vehicles": vehicles, "incidents": [self._inc(r) for r in inc]}
 
     def forecast_rows(self, device: Optional[str] = None, since: Optional[float] = None) -> List[dict]:
+        self.flush()
         q, args = "SELECT device,ts,risk,risk_pred,temp,temp_eta,fuel,fuel_min FROM forecast_log WHERE 1=1", []
         if device:
             q += " AND device=?"; args.append(device)

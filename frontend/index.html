@@ -24,22 +24,23 @@
   .veh-wrap, .stn-wrap { background:none; border:none; }
   /* vehicles glide between GPS fixes instead of jumping (disabled while the map zooms) */
   .leaflet-container:not(.leaflet-zoom-anim) .veh-wrap { transition: transform .95s linear; }
-  .veh { position:relative; width:24px; height:44px; transition:transform .8s ease-out; filter:drop-shadow(0 2px 2.5px rgba(0,0,0,.38)); }
+  .veh { position:relative; width:15px; height:27px; transition:transform .8s ease-out; filter:drop-shadow(0 1.5px 1.8px rgba(0,0,0,.38)); }
   .veh svg { position:relative; z-index:2; display:block; }
-  .veh .halo { position:absolute; inset:-8px -8px; border-radius:50%; border:2px solid transparent; z-index:1; }
+  .veh .halo { position:absolute; inset:-6px -6px; border-radius:50%; border:2px solid transparent; z-index:1; }
   .veh.sel .halo { border-color:var(--ink); background:rgba(28,25,23,.06); }
   .veh.crit .halo { border-color:#dc2626; animation:pulse 1.4s ease-out infinite; }
-  @keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(220,38,38,.45)} 100%{box-shadow:0 0 0 16px rgba(220,38,38,0)} }
+  @keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(220,38,38,.45)} 100%{box-shadow:0 0 0 12px rgba(220,38,38,0)} }
   input[type=range] { -webkit-appearance:none; appearance:none; height:4px; border-radius:4px; background:#e7e5e4; outline:none; }
   input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:16px; height:16px; border-radius:50%; background:#1c1917; border:3px solid #fff; box-shadow:0 0 0 1px #d6d3d1; cursor:pointer; }
   input[type=range].rp::-webkit-slider-thumb { background:#4f46e5; }
   ::-webkit-scrollbar { width:6px } ::-webkit-scrollbar-thumb { background:#d6d3d1; border-radius:6px }
+  .chip { display:inline-flex; align-items:center; gap:6px; padding:5px 11px; border-radius:999px; font-size:12px; cursor:pointer; user-select:none; }
 </style>
 </head>
 <body>
 <div id="root"></div>
 <script type="text/babel">
-const { useState, useEffect, useRef, useMemo } = React;
+const { useState, useEffect, useRef, useMemo, useCallback } = React;
 
 const LEVELS = {
   low:      { label: "Safe",     color: "#16a34a", soft: "#dcfce7" },
@@ -48,14 +49,30 @@ const LEVELS = {
   critical: { label: "Critical", color: "#dc2626", soft: "#fee2e2" },
 };
 const levelOf = s => s < 30 ? "low" : s < 60 ? "medium" : s < 80 ? "high" : "critical";
+const GRADE = { A: { color: "#16a34a", soft: "#dcfce7" }, B: { color: "#65a30d", soft: "#ecfccb" }, C: { color: "#d97706", soft: "#fef3c7" }, D: { color: "#dc2626", soft: "#fee2e2" } };
 const SIGNALS = { overspeed: "Speeding", geofence: "Zone violations", engine_temp: "Engine heat", harsh_braking: "Hard braking", repeat_incidents: "Repeat incidents" };
 const FILTERS = [["all", "All"], ["geofence", "Zones"], ["overspeed", "Speeding"], ["engine_temp", "Engine"], ["harsh_braking", "Braking"]];
 const INDIGO = "#4f46e5";
 const TONE = { ok: "#16a34a", warn: "#d97706", crit: "#dc2626" };
+const BIG_FLEET = 150;
 
 const ago = (ts, now) => { const s = Math.max(0, Math.round(now / 1000 - ts)); return s < 5 ? "just now" : s < 60 ? s + "s ago" : s < 3600 ? Math.floor(s / 60) + " min ago" : Math.floor(s / 3600) + " h ago"; };
 const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const mins = s => s == null ? "" : s < 60 ? "under a minute" : "about " + Math.round(s / 60) + " min";
+const num = n => n == null ? "–" : Number(n).toLocaleString();
+const api = (url, opts) => fetch(url, opts).then(r => r.json());
+
+function usePoll(url, ms, enabled = true) {
+  const [data, setData] = useState(null);
+  useEffect(() => {
+    if (!enabled || !url) return;
+    let stop = false;
+    const go = () => api(url).then(d => { if (!stop) setData(d); }).catch(() => {});
+    go(); const t = setInterval(go, ms);
+    return () => { stop = true; clearInterval(t); };
+  }, [url, ms, enabled]);
+  return data;
+}
 
 function say(i) {
   const d = i.detail || {};
@@ -65,7 +82,7 @@ function say(i) {
       ? `Dangerously fast: ${Math.round(d.speed)} km/h${road} (limit ${Math.round(d.limit)})`
       : `Over the limit: ${Math.round(d.speed)} km/h${road} (limit ${Math.round(d.limit)})`;
     case "engine_temp": return i.severity === "critical" ? `Engine overheating at ${Math.round(d.temp)} °C` : `Engine running hot at ${Math.round(d.temp)} °C`;
-    case "harsh_braking": return `Hard braking: ${Math.round(d.from)} to ${Math.round(d.to)} km/h`;
+    case "harsh_braking": return `Hard braking: ${Math.round(d.from)} to ${Math.round(d.to)} km/h${d.atJunction ? " at a junction" : ""}`;
     case "geofence": return d.kind === "restricted" ? `Entered restricted area: ${d.zone}` : `Left the operating area`;
     case "geofence_info": return `${d.event === "enter" ? "Entered" : "Left"} ${d.zone}`;
     default: return i.title;
@@ -79,8 +96,6 @@ function status(v) {
   if (v.speed < 1) return { text: "Stopped", tone: "ok" };
   return { text: "Driving normally", tone: "ok" };
 }
-
-// Urgency used to sort the forecast table (lower = sooner / worse).
 function urgency(v) {
   const f = v.forecast; if (!f) return 99;
   if (f.temp && f.temp.state === "critical") return 0;
@@ -107,11 +122,12 @@ function useFleet() {
   const [vehicles, setVehicles] = useState({});
   const [incidents, setIncidents] = useState([]);
   const [summary, setSummary] = useState(null);
+  const [zones, setZones] = useState([]);
   const [live, setLive] = useState(false);
   useEffect(() => {
     let ws, stop = false, timer;
     const load = async () => {
-      const [i, s] = await Promise.all([fetch("/api/incidents?limit=150").then(r => r.json()), fetch("/api/summary").then(r => r.json())]);
+      const [i, s] = await Promise.all([api("/api/incidents?limit=150"), api("/api/summary")]);
       setIncidents(i); setSummary(s);
     };
     const connect = () => {
@@ -122,68 +138,92 @@ function useFleet() {
         const msg = JSON.parse(m.data);
         if (msg.type === "snapshot") setVehicles(Object.fromEntries(msg.data.map(v => [v.deviceId, v])));
         else if (msg.type === "vehicle") setVehicles(p => ({ ...p, [msg.data.deviceId]: msg.data }));
+        else if (msg.type === "vehicles") setVehicles(p => { const n = { ...p }; msg.data.forEach(v => { n[v.deviceId] = { ...(p[v.deviceId] || {}), ...v }; }); return n; });
         else if (msg.type === "incident") setIncidents(p => [msg.data, ...p].slice(0, 300));
+        else if (msg.type === "zones") setZones(msg.data);
       };
     };
     connect();
-    const poll = setInterval(() => fetch("/api/summary").then(r => r.json()).then(setSummary).catch(() => {}), 3000);
+    const poll = setInterval(() => api("/api/summary").then(setSummary).catch(() => {}), 3000);
     return () => { stop = true; clearTimeout(timer); clearInterval(poll); ws && ws.close(); };
   }, []);
-  return { vehicles, incidents, summary, live };
+  return { vehicles, incidents, summary, live, zones };
 }
 
-// Top-down car: tapered body, tinted glass, roof, mirrors, head and tail lights. Points north; the map rotates it.
-const carSvg = c => `<svg viewBox="0 0 24 44" width="24" height="44" xmlns="http://www.w3.org/2000/svg">
+// Small top-down car (points north; the map rotates it): tapered body, tinted glass, mirrors, head and tail lights.
+const carSvg = c => `<svg viewBox="0 0 24 44" width="15" height="27" xmlns="http://www.w3.org/2000/svg">
 <ellipse cx="3" cy="15.5" rx="2.1" ry="1.7" fill="${c}" stroke="#fff" stroke-width="1"/><ellipse cx="21" cy="15.5" rx="2.1" ry="1.7" fill="${c}" stroke="#fff" stroke-width="1"/>
-<path class="body" d="M12 1.2C16.6 1.2 19.6 3.6 20.3 9.4L20.9 33.5C21 39.3 17.4 42.8 12 42.8C6.6 42.8 3 39.3 3.1 33.5L3.7 9.4C4.4 3.6 7.4 1.2 12 1.2Z" fill="${c}" stroke="#fff" stroke-width="1.5"/>
+<path class="body" d="M12 1.2C16.6 1.2 19.6 3.6 20.3 9.4L20.9 33.5C21 39.3 17.4 42.8 12 42.8C6.6 42.8 3 39.3 3.1 33.5L3.7 9.4C4.4 3.6 7.4 1.2 12 1.2Z" fill="${c}" stroke="#fff" stroke-width="1.8"/>
 <path d="M6.4 12.2C8.6 10.6 15.4 10.6 17.6 12.2L16.6 17.6H7.4Z" fill="#1e293b" opacity=".92"/>
 <path d="M6.2 29.2H17.8L18.6 34C16.6 35.8 7.4 35.8 5.4 34Z" fill="#1e293b" opacity=".88"/>
 <rect x="7.2" y="18.6" width="9.6" height="9.4" rx="2.6" fill="#fff" opacity=".22"/>
 <rect x="5.6" y="3.1" width="3.6" height="1.5" rx=".7" fill="#fef9c3"/><rect x="14.8" y="3.1" width="3.6" height="1.5" rx=".7" fill="#fef9c3"/>
 <rect x="5.4" y="39.6" width="3.8" height="1.4" rx=".7" fill="#ef4444"/><rect x="14.8" y="39.6" width="3.8" height="1.4" rx=".7" fill="#ef4444"/>
 </svg>`;
-const pumpSvg = `<svg viewBox="0 0 20 20" width="20" height="20"><rect x="1" y="1" width="18" height="18" rx="5" fill="#fff" stroke="#a8a29e"/><path d="M6 14V6.5a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1V14M5.2 14h7.1M11.5 8.5l2 1.2v3.3" fill="none" stroke="#57534e" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+const pumpSvg = `<svg viewBox="0 0 20 20" width="16" height="16"><rect x="1" y="1" width="18" height="18" rx="5" fill="#fff" stroke="#a8a29e"/><path d="M6 14V6.5a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1V14M5.2 14h7.1M11.5 8.5l2 1.2v3.3" fill="none" stroke="#57534e" stroke-width="1.3" stroke-linecap="round"/></svg>`;
 const bearing = (a, b) => { const r = Math.PI / 180, dl = (b[1] - a[1]) * r * Math.cos(a[0] * r), dp = (b[0] - a[0]) * r; return (Math.atan2(dl, dp) / r + 360) % 360; };
+const PREVIEW = { color: INDIGO, weight: 2, dashArray: "5 5", fillColor: INDIGO, fillOpacity: .08 };
 
-function FleetMap({ vehicles, zones, stations, selected, onSelect, trail }) {
-  const ref = useRef(null), map = useRef(null), markers = useRef({}), last = useRef({}), angle = useRef({}), trailLine = useRef(null), fitted = useRef(false), stn = useRef(false);
+function FleetMap({ vehicles, zones, stations, selected, onSelect, trail, drawMode, onDraw, onCancelDraw, drawApi }) {
+  const ref = useRef(null), map = useRef(null), markers = useRef({}), last = useRef({}), angle = useRef({});
+  const trailLine = useRef(null), fitted = useRef(false), stn = useRef(false), zoneLayer = useRef(null), dotsMode = useRef(null), canvas = useRef(null);
   useEffect(() => {
     map.current = L.map(ref.current, { zoomControl: true }).setView([12.9716, 77.5946], 12);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map.current);
+    zoneLayer.current = L.layerGroup().addTo(map.current);
+    canvas.current = L.canvas({ padding: 0.5 });
     setTimeout(() => map.current && map.current.invalidateSize(), 300);
     return () => map.current.remove();
   }, []);
+
+  // zones (re-drawn whenever the list changes, including zones drawn by other users)
   useEffect(() => {
+    const g = zoneLayer.current; g.clearLayers();
     zones.forEach(z => {
-      const st = z.kind === "restricted" ? { color: "#dc2626", fillColor: "#dc2626", fillOpacity: .12, weight: 1.2 } : { color: "#a8a29e", fillOpacity: 0, weight: 1.2, dashArray: "5 6", interactive: false };
+      const restricted = z.kind === "restricted";
+      const st = restricted ? { color: z.custom ? "#7c3aed" : "#dc2626", fillColor: restricted && z.custom ? "#7c3aed" : "#dc2626", fillOpacity: .12, weight: z.custom ? 2 : 1.2 }
+                            : { color: z.custom ? "#7c3aed" : "#a8a29e", fillOpacity: z.custom ? .05 : 0, fillColor: "#7c3aed", weight: z.custom ? 2 : 1.2, dashArray: "5 6", interactive: !!z.custom };
       const shape = z.shape === "circle" ? L.circle(z.center, { radius: z.radius_m, ...st }) : L.polygon(z.points, st);
-      if (z.kind === "restricted") shape.bindTooltip(z.name);
-      shape.addTo(map.current).bringToBack();
+      if (restricted || z.custom) shape.bindTooltip(z.name + (z.custom ? " (your zone, " + z.kind + ")" : " (restricted)"));
+      shape.addTo(g); shape.bringToBack();
     });
   }, [zones]);
+
   useEffect(() => {
     if (stn.current || !stations.length) return; stn.current = true;
-    stations.forEach(s => L.marker([s.lat, s.lon], { icon: L.divIcon({ className: "stn-wrap", html: pumpSvg, iconSize: [20, 20], iconAnchor: [10, 10] }), zIndexOffset: -500 }).bindTooltip(s.name).addTo(map.current));
+    stations.forEach(s => L.marker([s.lat, s.lon], { icon: L.divIcon({ className: "stn-wrap", html: pumpSvg, iconSize: [16, 16], iconAnchor: [8, 8] }), zIndexOffset: -500 }).bindTooltip(s.name).addTo(map.current));
   }, [stations]);
+
+  // vehicles: small car icons for normal fleets, lightweight canvas dots for large ones
   useEffect(() => {
-    Object.values(vehicles).forEach(v => {
-      if (v.lat == null) return;
+    const list = Object.values(vehicles).filter(v => v.lat != null);
+    const dots = list.length > BIG_FLEET;
+    if (dotsMode.current !== null && dotsMode.current !== dots) {                 // fleet crossed the threshold: rebuild markers
+      Object.values(markers.current).forEach(m => m.remove()); markers.current = {};
+    }
+    dotsMode.current = dots;
+    list.forEach(v => {
       const pos = [v.lat, v.lon], lv = LEVELS[v.riskLevel] || LEVELS.low;
       let m = markers.current[v.deviceId];
       if (!m) {
-        m = L.marker(pos, { icon: L.divIcon({ className: "veh-wrap", html: `<div class="veh"><div class="halo"></div>${carSvg(lv.color)}</div>`, iconSize: [24, 44], iconAnchor: [12, 22] }) }).addTo(map.current);
+        m = dots ? L.circleMarker(pos, { renderer: canvas.current, radius: 3.2, weight: 1, color: "#fff", fillOpacity: .95, fillColor: lv.color })
+                 : L.marker(pos, { icon: L.divIcon({ className: "veh-wrap", html: `<div class="veh"><div class="halo"></div>${carSvg(lv.color)}</div>`, iconSize: [15, 27], iconAnchor: [7.5, 13.5] }) });
+        m.addTo(map.current);
         m.on("click", () => onSelect(v.deviceId));
-        m.bindTooltip("", { direction: "top", offset: [0, -20] });
+        if (!dots) m.bindTooltip("", { direction: "top", offset: [0, -14] });
         markers.current[v.deviceId] = m;
+      }
+      m.setLatLng(pos);
+      if (dots) {
+        m.setStyle({ fillColor: lv.color, radius: v.deviceId === selected ? 7 : 3.2, color: v.deviceId === selected ? "#1c1917" : "#fff", weight: v.deviceId === selected ? 2 : 1 });
+        return;
       }
       const prev = last.current[v.deviceId];
       if (prev && (Math.abs(prev[0] - pos[0]) + Math.abs(prev[1] - pos[1])) > 0.00002) {
         const target = bearing(prev, pos), cur = angle.current[v.deviceId];
-        // unwrap so a 350 -> 10 degree turn rotates 20 degrees, not 340
-        angle.current[v.deviceId] = cur == null ? target : cur + ((target - cur + 540) % 360 - 180);
+        angle.current[v.deviceId] = cur == null ? target : cur + ((target - cur + 540) % 360 - 180);     // shortest turn
       }
       last.current[v.deviceId] = pos;
-      m.setLatLng(pos);
       m.setTooltipContent(`<b>${v.deviceId}</b> · ${Math.round(v.speed)} km/h${v.speedLimit ? " (limit " + Math.round(v.speedLimit) + ")" : ""} · ${lv.label}`);
       const el = m.getElement() && m.getElement().querySelector(".veh");
       if (el) {
@@ -193,17 +233,67 @@ function FleetMap({ vehicles, zones, stations, selected, onSelect, trail }) {
         el.querySelectorAll(".body, ellipse").forEach(n => n.setAttribute("fill", lv.color));
       }
     });
-    if (!fitted.current && Object.keys(markers.current).length > 3) {
+    if (!fitted.current && list.length > 3) {
       fitted.current = true;
       map.current.invalidateSize();
-      map.current.fitBounds(L.latLngBounds(Object.values(last.current)).pad(0.2), { maxZoom: 14, animate: false });
+      map.current.fitBounds(L.latLngBounds(list.map(v => [v.lat, v.lon])).pad(0.2), { maxZoom: 14, animate: false });
     }
   }, [vehicles, selected]);
+
   useEffect(() => {
     if (trailLine.current) { trailLine.current.remove(); trailLine.current = null; }
     if (trail && trail.length > 1) trailLine.current = L.polyline(trail.map(p => [p.lat, p.lon]), { color: "#1c1917", weight: 2.5, opacity: .55, dashArray: "2 6", lineCap: "round" }).addTo(map.current);
   }, [trail]);
+
+  // zone drawing: circle = click centre then click radius; polygon = click points, double-click / Enter / Finish button
+  useEffect(() => {
+    const m = map.current; if (!drawMode || !m) return;
+    m.getContainer().style.cursor = "crosshair"; m.doubleClickZoom.disable();
+    let pts = [], center = null, ring = null, poly = null, rubber = null;
+    const clear = () => { [ring, poly, rubber].forEach(l => l && l.remove()); ring = poly = rubber = null; };
+    const finishPoly = () => { if (pts.length >= 3) onDraw({ shape: "polygon", points: pts.map(p => [p.lat, p.lng]) }); };
+    drawApi.current = { finish: finishPoly };
+    const onClick = e => {
+      if (drawMode === "circle") {
+        if (!center) { center = e.latlng; ring = L.circle(center, { radius: 40, ...PREVIEW }).addTo(m); return; }
+        const r = m.distance(center, e.latlng);
+        if (r >= 30) onDraw({ shape: "circle", center: [center.lat, center.lng], radius_m: Math.round(r) });
+      } else {
+        if (pts.length && m.distance(pts[pts.length - 1], e.latlng) < 4) return;            // second click of a double-click
+        pts.push(e.latlng);
+        if (poly) poly.setLatLngs(pts); else poly = L.polygon(pts, PREVIEW).addTo(m);
+      }
+    };
+    const onMove = e => {
+      if (drawMode === "circle" && center && ring) ring.setRadius(Math.max(30, m.distance(center, e.latlng)));
+      else if (drawMode === "polygon" && pts.length) { const p = pts.concat([e.latlng]); if (rubber) rubber.setLatLngs(p); else rubber = L.polyline(p, { color: INDIGO, weight: 1.5, dashArray: "3 4" }).addTo(m); }
+    };
+    const onKey = ev => { if (ev.key === "Escape") onCancelDraw(); if (ev.key === "Enter" && drawMode === "polygon") finishPoly(); };
+    m.on("click", onClick); m.on("mousemove", onMove); m.on("dblclick", finishPoly); window.addEventListener("keydown", onKey);
+    return () => { m.off("click", onClick); m.off("mousemove", onMove); m.off("dblclick", finishPoly); window.removeEventListener("keydown", onKey);
+      clear(); m.getContainer().style.cursor = ""; setTimeout(() => m.doubleClickZoom.enable(), 300); drawApi.current = null; };
+  }, [drawMode]);
   return <div ref={ref} className="w-full h-full" />;
+}
+
+function ZoneTool({ zones, mode, setMode, kind, setKind, name, setName, onDelete, drawApi }) {
+  const mine = zones.filter(z => z.custom);
+  const hint = mode === "circle" ? "Click the centre, move out, then click again to set the radius." : mode === "polygon" ? "Click each corner. Double-click, Enter or Finish to close the shape." : null;
+  const btn = (id, label) => <button onClick={() => setMode(mode === id ? null : id)} className={"chip " + (mode === id ? "bg-stone-900 text-white" : "bg-stone-100 text-stone-700 hover:bg-stone-200")}>{label}</button>;
+  return (<div className="absolute right-3 top-3 z-[1000] w-56 rounded-xl bg-white/95 border border-stone-200 shadow-sm p-3 text-[12px]">
+    <div className="font-medium text-[13px] mb-2">Draw a geofence</div>
+    <div className="flex gap-1.5 mb-2">{btn("circle", "Circle")}{btn("polygon", "Polygon")}</div>
+    <div className="flex gap-1.5 mb-2">
+      <span onClick={() => setKind("restricted")} className={"chip " + (kind === "restricted" ? "bg-red-100 text-red-700" : "bg-stone-100 text-stone-600")}>Restricted</span>
+      <span onClick={() => setKind("allowed")} className={"chip " + (kind === "allowed" ? "bg-sky-100 text-sky-700" : "bg-stone-100 text-stone-600")}>Allowed</span></div>
+    <input value={name} onChange={e => setName(e.target.value)} placeholder="Zone name" maxLength={60} className="w-full border border-stone-200 rounded-lg px-2.5 py-1.5 mb-2 outline-none focus:border-stone-400" />
+    {hint ? <div className="text-indigo-600 mb-1.5">{hint}</div> : <div className="muted mb-1.5">{kind === "restricted" ? "Vehicles entering it are flagged." : "Vehicles leaving it are flagged."} Takes effect immediately.</div>}
+    {mode === "polygon" && <button onClick={() => drawApi.current && drawApi.current.finish()} className="chip bg-indigo-600 text-white mb-1.5">Finish shape</button>}
+    {mode && <button onClick={() => setMode(null)} className="chip bg-stone-100 text-stone-600 ml-1">Cancel</button>}
+    {mine.length > 0 && <div className="mt-2 pt-2 border-t border-stone-100"><div className="muted mb-1">Your zones</div>
+      <div className="max-h-28 overflow-auto space-y-1">{mine.map(z => <div key={z.id} className="flex items-center justify-between gap-2"><span className="truncate" title={z.name}>{z.name} <span className="muted">· {z.kind}</span></span>
+        <button onClick={() => onDelete(z.id)} className="muted hover:text-red-600" title="Delete zone">✕</button></div>)}</div></div>}
+  </div>);
 }
 
 function Stat({ label, value, hint, color }) {
@@ -229,9 +319,10 @@ function Meter({ label, value, unit, max, marks, color, note }) {
 function Detail({ v, detail, limits, onBack, now }) {
   const st = status(v), lim = limits || { speed: 80, tempWarn: 100, tempCritical: 110 };
   const replay = !!v.replay, limit = v.speedLimit || lim.speed;
+  const expl = v.explanation || [];
   const speedColor = v.speed > limit ? "#dc2626" : "#16a34a";
   const tempColor = v.engineTemperature >= lim.tempCritical ? "#dc2626" : v.engineTemperature >= lim.tempWarn ? "#d97706" : "#16a34a";
-  const total = (v.explanation || []).reduce((a, p) => a + p.points, 0) || 1;
+  const total = expl.reduce((a, p) => a + p.points, 0) || 1;
   const roadNote = v.road ? `${v.road} · limit ${Math.round(limit)} km/h` : `Speed limit ${Math.round(limit)} km/h`;
   return (<div className="p-5 space-y-5">
     <button onClick={onBack} className="text-[13px] muted hover:text-stone-900">← All vehicles</button>
@@ -247,13 +338,13 @@ function Detail({ v, detail, limits, onBack, now }) {
     </div>
     {!replay && <div>
       <div className="text-[13px] font-medium mb-2">Why this score</div>
-      {v.explanation.length === 0 ? <div className="text-sm muted">Nothing is raising this vehicle's risk right now.</div> :
-        <div className="space-y-3">{v.explanation.map(p => (
+      {v.lean && !v.explanation ? <div className="text-sm muted">Loading…</div> : expl.length === 0 ? <div className="text-sm muted">Nothing is raising this vehicle's risk right now.</div> :
+        <div className="space-y-3">{expl.map(p => (
           <div key={p.signal}><div className="flex justify-between text-[13px]"><span className="font-medium">{SIGNALS[p.signal] || p.signal}</span><span className="muted tabular-nums">+{p.points}</span></div>
-            <div className="h-1 rounded-full bg-stone-100 mt-1.5"><div className="h-1 rounded-full" style={{ width: (p.points / total * 100) + "%", background: LEVELS[v.riskLevel].color }}></div></div>
+            <div className="h-1 rounded-full bg-stone-100 mt-1.5"><div className="h-1 rounded-full" style={{ width: (p.points / total * 100) + "%", background: (LEVELS[v.riskLevel] || LEVELS.low).color }}></div></div>
             <div className="text-xs muted mt-1">{p.detail}</div></div>))}</div>}
     </div>}
-    {!replay && detail && detail.incidents.filter(i => i.severity !== "info").length > 0 && <div>
+    {!replay && detail && detail.incidents && detail.incidents.filter(i => i.severity !== "info").length > 0 && <div>
       <div className="text-[13px] font-medium mb-2">Recent events</div>
       <div className="space-y-1.5">{detail.incidents.filter(i => i.severity !== "info").slice(0, 5).map(i =>
         <div key={i.id} className="flex justify-between gap-3 text-[13px]"><span>{say(i)}</span><span className="muted whitespace-nowrap">{ago(i.ts, now)}</span></div>)}</div></div>}
@@ -297,7 +388,6 @@ function RiskChart({ hist, cursor }) {
       <span className="flex items-center gap-1.5"><span className="inline-block w-4 border-t-2 border-dashed" style={{ borderColor: INDIGO }}></span>Forecast made {Math.round(hist.horizon_s / 6) / 10} min earlier</span>
       {hist.mae_model != null && <span className="ml-auto">avg. error ±{hist.mae_model}</span>}</div></div>);
 }
-
 function engineCell(f) {
   const t = f && f.temp; if (!t) return { text: "–", tone: "ok" };
   if (t.state === "critical") return { text: "Overheating · " + Math.round(t.level) + " °C", tone: "crit" };
@@ -313,8 +403,7 @@ function fuelCell(f) {
   if (u.urgency === "ok") return { text: base, tone: "ok" };
   return { text: base + (u.station ? " · " + u.station.replace(/ Fuel.*/, "") + " " + u.station_km + " km" : ""), tone: u.urgency === "now" ? "crit" : "warn" };
 }
-
-function ForecastTab({ vehicles, acc, hist, sel, setSelected, horizonMin, replayTs, replay, summary }) {
+function ForecastTab({ vehicles, acc, hist, sel, setSelected, horizonMin, replayTs, replay, summary, big }) {
   const rows = useMemo(() => Object.values(vehicles).filter(v => v.forecast).sort((a, b) => urgency(a) - urgency(b)), [vehicles]);
   const soon = useMemo(() => comingUp(vehicles, horizonMin), [vehicles, horizonMin]);
   const count = fn => rows.filter(fn).length;
@@ -330,13 +419,13 @@ function ForecastTab({ vehicles, acc, hist, sel, setSelected, horizonMin, replay
   }
   const arrow = t => t === "rising" ? "↗" : t === "falling" ? "↘" : "→";
   return (<div className="space-y-5">
+    {big && <div className="rounded-xl p-3 text-[13px] bg-stone-100 text-stone-600">Large fleet: showing forecasts for the 50 highest-risk vehicles.</div>}
     <section className="panel grid grid-cols-2 md:grid-cols-4 divide-x divide-stone-200">
       <Stat label="Overheating soon" value={nHot} hint={"engines trending toward " + (summary && summary.limits ? summary.limits.tempCritical : 110) + " °C"} color={nHot ? "#dc2626" : null} />
       <Stat label="Need fuel" value={nFuel} hint="below 25% or under 15 min left" color={nFuel ? "#d97706" : null} />
       <Stat label="Risk rising" value={nRise} hint={"expected to worsen in " + horizonMin + " min"} color={nRise ? "#d97706" : null} />
       <Stat label="Forecast error" value={acc && acc.n >= 10 ? "±" + acc.mae_model : "–"} hint={acc && acc.n >= 10 ? "pts vs ±" + acc.mae_naive + " if assuming no change" : "scoring as data arrives"} />
     </section>
-
     <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
       <div className="panel lg:col-span-2 p-5">
         <div className="text-[13px] font-medium">Fleet forecast</div>
@@ -344,7 +433,7 @@ function ForecastTab({ vehicles, acc, hist, sel, setSelected, horizonMin, replay
         <div className="hidden md:grid grid-cols-[1.1fr_1.3fr_1.6fr_1.8fr] gap-3 text-[11px] uppercase tracking-wide muted pb-2 border-b border-stone-100">
           <span>Vehicle</span><span>Risk in {horizonMin} min</span><span>Engine</span><span>Fuel</span></div>
         <div className="divide-y divide-stone-100">
-          {rows.map(r => { const e = engineCell(r.forecast), u = fuelCell(r.forecast), rk = r.forecast.risk; return (
+          {rows.slice(0, 50).map(r => { const e = engineCell(r.forecast), u = fuelCell(r.forecast), rk = r.forecast.risk; return (
             <div key={r.deviceId} onClick={() => setSelected(r.deviceId)} className={"grid grid-cols-2 md:grid-cols-[1.1fr_1.3fr_1.6fr_1.8fr] gap-x-3 gap-y-1 py-3 px-2 -mx-2 rounded-lg cursor-pointer hover:bg-stone-50 text-[13px] " + (r.deviceId === sel ? "bg-stone-50" : "")}>
               <div className="font-medium">{r.deviceId}</div>
               <div className="tabular-nums"><span className="muted">{Math.round(rk.risk_now)}</span> → <b style={{ color: LEVELS[levelOf(rk.risk_pred)].color }}>{Math.round(rk.risk_pred)}</b> <span style={{ color: rk.trend === "rising" ? "#dc2626" : rk.trend === "falling" ? "#16a34a" : "#a8a29e" }}>{arrow(rk.trend)}</span></div>
@@ -353,7 +442,6 @@ function ForecastTab({ vehicles, acc, hist, sel, setSelected, horizonMin, replay
           {rows.length === 0 && <div className="text-sm muted py-6 text-center">Waiting for vehicles…</div>}
         </div>
       </div>
-
       <div className="panel p-5 space-y-5">
         {!v || !f ? <div className="text-sm muted">Select a vehicle to see its forecast.</div> : <>
           <div className="flex items-start justify-between"><div><div className="text-xl font-semibold">{v.deviceId}</div>
@@ -375,7 +463,6 @@ function ForecastTab({ vehicles, acc, hist, sel, setSelected, horizonMin, replay
         </>}
       </div>
     </section>
-
     <section className="panel p-5">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div><div className="text-[13px] font-medium">Coming up</div><div className="text-xs muted mb-2">Predicted for the next {horizonMin} min</div>
@@ -394,11 +481,161 @@ function ForecastTab({ vehicles, acc, hist, sel, setSelected, horizonMin, replay
   </div>);
 }
 
+/* ------------------------------------------------------------- drivers tab ---- */
+function GradeChip({ g, big }) {
+  const c = GRADE[g] || GRADE.D;
+  return <span className={"inline-flex items-center justify-center rounded-lg font-semibold " + (big ? "w-9 h-9 text-lg" : "w-6 h-6 text-xs")} style={{ background: c.soft, color: c.color }}>{g}</span>;
+}
+function ScoreRing({ score, grade }) {
+  const r = 46, c = 2 * Math.PI * r, col = (GRADE[grade] || GRADE.D).color;
+  return (<svg viewBox="0 0 120 120" className="w-28 h-28">
+    <circle cx="60" cy="60" r={r} fill="none" stroke="#f5f5f4" strokeWidth="9" />
+    <circle cx="60" cy="60" r={r} fill="none" stroke={col} strokeWidth="9" strokeLinecap="round" strokeDasharray={c} strokeDashoffset={c * (1 - score / 100)} transform="rotate(-90 60 60)" />
+    <text x="60" y="58" textAnchor="middle" fontSize="28" fontWeight="600" fill="#1c1917">{score}</text>
+    <text x="60" y="76" textAnchor="middle" fontSize="11" fill="#78716c">safety score</text></svg>);
+}
+const TIP = { high: { bar: "#dc2626", bg: "#fef2f2" }, medium: { bar: "#d97706", bg: "#fffbeb" }, good: { bar: "#16a34a", bg: "#f0fdf4" } };
+
+function DriversTab({ lb, card, sel, setSel }) {
+  if (!lb) return <div className="panel p-8 text-center muted text-sm">Loading driver scores…</div>;
+  if (!lb.count) return <div className="panel p-8 text-center muted text-sm">Waiting for vehicles to report…</div>;
+  const worst = lb.worst.length ? lb.worst : [...lb.best].reverse().slice(0, 3);
+  const nD = lb.distribution.D || 0;
+  const row = (c, i) => (
+    <div key={c.deviceId} onClick={() => setSel(c.deviceId)} className={"grid grid-cols-[28px_1.6fr_1.4fr_40px_70px] md:grid-cols-[36px_1.6fr_1.6fr_44px_80px_1.6fr] items-center gap-3 py-2.5 px-2 -mx-2 rounded-lg cursor-pointer hover:bg-stone-50 text-[13px] " + (c.deviceId === sel ? "bg-stone-50" : "")}>
+      <span className="text-stone-400 tabular-nums">{c.rank}</span>
+      <div className="min-w-0"><div className="font-medium truncate">{c.driver}</div><div className="text-xs muted">{c.deviceId}{c.calibrating ? " · calibrating" : ""}</div></div>
+      <div className="flex items-center gap-2"><div className="flex-1 h-1.5 rounded-full bg-stone-100"><div className="h-1.5 rounded-full" style={{ width: c.score + "%", background: (GRADE[c.grade] || GRADE.D).color }}></div></div><span className="tabular-nums w-7 text-right font-medium">{c.score}</span></div>
+      <GradeChip g={c.grade} />
+      <span className="text-xs muted tabular-nums">{c.distance_km} km</span>
+      <div className="hidden md:flex gap-1.5 text-[11px] muted flex-wrap">{c.stats.overspeed > 0 && <span>{c.stats.overspeed} speeding</span>}{c.stats.hardBraking > 0 && <span>{c.stats.hardBraking} braking</span>}{c.stats.zoneViolations > 0 && <span>{c.stats.zoneViolations} zone</span>}{c.stats.engineEpisodes > 0 && <span>{c.stats.engineEpisodes} engine</span>}</div>
+    </div>);
+  const best = lb.best[0];
+  return (<div className="space-y-5">
+    <section className="panel grid grid-cols-2 md:grid-cols-4 divide-x divide-stone-200">
+      <Stat label="Fleet average" value={lb.fleetAverage} hint="safety score, 100 is best" color={(GRADE[lb.fleetAverage >= 90 ? "A" : lb.fleetAverage >= 80 ? "B" : lb.fleetAverage >= 65 ? "C" : "D"]).color} />
+      <Stat label="Top driver" value={best.score} hint={best.driver} color="#16a34a" />
+      <Stat label="Need coaching" value={nD} hint="drivers graded D (below 65)" color={nD ? "#dc2626" : null} />
+      <Stat label="Drivers ranked" value={num(lb.count)} hint={"A " + (lb.distribution.A || 0) + " · B " + (lb.distribution.B || 0) + " · C " + (lb.distribution.C || 0) + " · D " + nD} />
+    </section>
+    <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+      <div className="lg:col-span-2 space-y-5">
+        <div className="panel p-5">
+          <div className="text-[13px] font-medium">Leaderboard</div>
+          <div className="text-xs muted mb-3">Safest first. Scores use this session's driving: incidents per 100 km, time over the limit, and zone and engine events. Driver names are synthetic.</div>
+          <div className="divide-y divide-stone-100">{lb.best.map(row)}</div>
+        </div>
+        <div className="panel p-5">
+          <div className="text-[13px] font-medium">Needs coaching</div>
+          <div className="text-xs muted mb-3">Lowest scores</div>
+          <div className="divide-y divide-stone-100">{worst.map(row)}</div>
+        </div>
+      </div>
+      <div className="panel p-5 space-y-5 self-start">
+        {!card ? <div className="text-sm muted">Select a driver to see their scorecard.</div> : <>
+          <div className="flex items-center gap-4"><ScoreRing score={card.score} grade={card.grade} />
+            <div><div className="text-lg font-semibold">{card.driver}</div><div className="text-xs muted">{card.deviceId} · rank {card.rank} of {card.of}</div>
+              <div className="flex items-center gap-2 mt-2"><GradeChip g={card.grade} big /><span className="text-xs muted">{card.distance_km} km · {card.active_min} min{card.calibrating ? " · not enough distance yet" : ""}</span></div></div></div>
+          <div><div className="text-[13px] font-medium mb-2">Where points were lost</div>
+            <div className="space-y-2.5">{card.breakdown.map(b => (
+              <div key={b.key}><div className="flex justify-between text-[13px]"><span>{b.label}</span><span className="muted tabular-nums">{b.penalty > 0 ? "−" + b.penalty : "0"}</span></div>
+                <div className="h-1 rounded-full bg-stone-100 mt-1"><div className="h-1 rounded-full bg-stone-800" style={{ width: Math.min(100, b.penalty / 35 * 100) + "%" }}></div></div>
+                <div className="text-[11px] muted mt-0.5">{b.detail}</div></div>))}</div></div>
+          <div><div className="text-[13px] font-medium mb-2">Coaching tips</div>
+            <div className="space-y-2">{card.tips.map((t, i) => { const s = TIP[t.level] || TIP.medium; return (
+              <div key={i} className="rounded-lg p-3 text-[13px]" style={{ background: s.bg, borderLeft: "3px solid " + s.bar }}>
+                <div className="font-medium">{t.title}</div><div className="text-stone-600 mt-0.5 leading-snug">{t.body}</div></div>); })}</div></div>
+        </>}
+      </div>
+    </section>
+  </div>);
+}
+
+/* ------------------------------------------------------------ pipeline tab ---- */
+function ScaleChart({ results }) {
+  if (!results.length) return null;
+  const W = 560, H = 190, P = 28, bw = Math.min(70, (W - 2 * P) / results.length - 18);
+  const max = Math.max(...results.map(r => r.events_per_s)) * 1.18;
+  const mean = results.reduce((a, r) => a + r.events_per_s, 0) / results.length;
+  const slot = (W - 2 * P) / results.length;
+  const y = v => H - 26 - (v / max) * (H - 52);
+  return (<svg viewBox={`0 0 ${W} ${H}`} className="w-full">
+    <line x1={P} x2={W - P} y1={y(mean)} y2={y(mean)} stroke="#d6d3d1" strokeDasharray="4 4" />
+    {results.map((r, i) => { const x = P + i * slot + (slot - bw) / 2; return (<g key={r.vehicles}>
+      <rect x={x} y={y(r.events_per_s)} width={bw} height={H - 26 - y(r.events_per_s)} rx="6" fill={INDIGO} opacity=".9" />
+      <text x={x + bw / 2} y={y(r.events_per_s) - 6} textAnchor="middle" fontSize="11" fontWeight="600" fill="#1c1917">{num(r.events_per_s)}</text>
+      <text x={x + bw / 2} y={H - 9} textAnchor="middle" fontSize="11" fill="#78716c">{num(r.vehicles)}</text></g>); })}
+  </svg>);
+}
+
+function PipelineTab({ summary, alerts, scale, onTest, onRun, ingest }) {
+  const [sizes, setSizes] = useState([100, 1000, 5000, 10000]);
+  const [seconds, setSeconds] = useState(20);
+  const [workers, setWorkers] = useState(1);
+  const [err, setErr] = useState("");
+  const ALL = [100, 1000, 5000, 10000];
+  const toggle = n => setSizes(s => s.includes(n) ? s.filter(x => x !== n) : [...s, n].sort((a, b) => a - b));
+  const res = scale && scale.results ? scale.results : [];
+  const eps = res.map(r => r.events_per_s);
+  const spread = eps.length > 1 ? Math.round(100 * (1 - Math.min(...eps) / Math.max(...eps))) : null;
+  const biggest = res.length ? res[res.length - 1] : null;
+  const cpus = scale ? scale.cpus : 1;
+  const run = async () => { setErr(""); const r = await onRun({ sizes, seconds, workers }); if (r && r.detail) setErr(r.detail); };
+  const modeInfo = alerts ? ({ kafka: { t: "Publishing to Kafka", c: "#16a34a", bg: "#dcfce7" }, loopback: { t: "Local loopback", c: "#d97706", bg: "#fef3c7" }, misconfigured: { t: "Misconfigured", c: "#dc2626", bg: "#fee2e2" } }[alerts.mode]) : null;
+  const flow = [["Fleet Guardian", "detects critical incidents"], ["Condense topic", alerts && alerts.topic ? alerts.topic : "not configured"], ["Output connector", "HTTP or Kafka"], ["Webhook / system", "receives alerts"]];
+  return (<div className="space-y-5">
+    <section className="panel p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div><div className="text-[13px] font-medium">Critical alerts topic</div>
+          <div className="text-xs muted mt-0.5">Critical incidents are published to their own Condense topic, so any connector or system can act on them.</div></div>
+        <div className="flex items-center gap-2">{modeInfo && <span className="chip" style={{ background: modeInfo.bg, color: modeInfo.c, cursor: "default" }}>{modeInfo.t}</span>}
+          <button onClick={onTest} className="chip bg-stone-900 text-white">Send test alert</button></div></div>
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mt-4">
+        {flow.map(([a, b], i) => (<div key={a} className="relative rounded-xl border border-stone-200 p-3"><div className="text-[13px] font-medium">{a}</div><div className="text-xs muted truncate" title={b}>{b}</div>
+          {i < 3 && <span className="hidden md:block absolute -right-3 top-1/2 -translate-y-1/2 text-stone-300 z-10">→</span>}
+          <div className="text-xs mt-2 tabular-nums" style={{ color: INDIGO }}>{i === 1 && alerts ? num(alerts.published) + " published" : i === 3 && alerts ? num(alerts.deliveredTotal) + " delivered" : " "}</div></div>))}</div>
+      {alerts && alerts.mode === "loopback" && <div className="mt-3 text-xs rounded-lg p-3" style={{ background: "#fffbeb", color: "#92400e" }}>No topic is configured, so alerts stay inside this app (local loopback) and nothing is sent to Kafka. Set <b>ALERTS_TOPIC</b> and the Kafka settings to publish to Condense.</div>}
+      {alerts && alerts.lastError && <div className="mt-3 text-xs rounded-lg p-3 bg-red-50 text-red-700">Last error: {alerts.lastError}</div>}
+      <div className="grid md:grid-cols-2 gap-5 mt-4">
+        {[["Published", alerts ? alerts.outbox : [], o => o.payload, o => o.state], ["Delivered", alerts ? alerts.delivered : [], o => o.payload, o => o.via]].map(([title, list, getP, getTag]) => (
+          <div key={title}><div className="text-[13px] font-medium mb-1.5">{title}</div>
+            <div className="max-h-52 overflow-auto divide-y divide-stone-100">
+              {list.length === 0 && <div className="text-xs muted py-3">Nothing yet. Critical incidents appear here.</div>}
+              {list.map((o, i) => { const p = getP(o); return (<div key={i} className="py-2 text-[12px] flex items-start gap-2"><span className="w-1.5 h-1.5 rounded-full bg-red-500 mt-1.5 flex-shrink-0"></span>
+                <div className="flex-1 min-w-0"><div className="truncate"><b>{p.deviceId}</b>{p.driver ? " · " + p.driver : ""} · {p.message}</div><div className="muted">{clock(p.ts)} · {getTag(o)}</div></div></div>); })}</div></div>))}
+      </div>
+    </section>
+
+    <section className="panel p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div><div className="text-[13px] font-medium">Scale test</div>
+          <div className="text-xs muted mt-0.5 max-w-xl">Runs the full detection, risk and forecast pipeline for simulated fleets, each vehicle reporting every second. Pipeline only: Kafka transport and the browser are not included.</div></div>
+        <div className="text-xs muted text-right">Live ingest: <b className="text-stone-800 tabular-nums">{num(ingest)}</b> events/s{summary ? " · " + num(summary.totalVehicles) + " vehicles" : ""}</div></div>
+      <div className="flex flex-wrap items-center gap-2 mt-4">
+        {ALL.map(n => <span key={n} onClick={() => toggle(n)} className={"chip " + (sizes.includes(n) ? "bg-stone-900 text-white" : "bg-stone-100 text-stone-600")}>{num(n)} vehicles</span>)}
+        <select value={seconds} onChange={e => setSeconds(+e.target.value)} className="chip bg-stone-100 text-stone-700 border-0 outline-none">{[10, 20, 30, 60].map(s => <option key={s} value={s}>{s}s each</option>)}</select>
+        <select value={workers} onChange={e => setWorkers(+e.target.value)} className="chip bg-stone-100 text-stone-700 border-0 outline-none">{[1, 2, 4, 8].filter(w => w <= cpus).map(w => <option key={w} value={w}>{w} worker{w > 1 ? "s" : ""}</option>)}</select>
+        <button disabled={scale && scale.running || !sizes.length} onClick={run} className="chip bg-indigo-600 text-white disabled:opacity-40">{scale && scale.running ? "Running…" : "Run scale test"}</button>
+        {err && <span className="text-xs text-red-600">{err}</span>}
+        {scale && scale.running && scale.plan && <span className="text-xs muted">{res.length} of {scale.plan.sizes.length} sizes done</span>}
+      </div>
+      {res.length > 0 && <div className="grid lg:grid-cols-2 gap-6 mt-5">
+        <div><div className="text-[13px]"><b>{num(Math.min(...eps))} to {num(Math.max(...eps))}</b> events per second across {num(res[0].vehicles)} to {num(biggest.vehicles)} vehicles{spread != null ? <span className="muted"> · spread {spread}%</span> : null}</div>
+          <div className="text-xs muted mb-1">Events per second by fleet size. A flat chart means cost per event does not grow with the fleet.</div><ScaleChart results={res} /></div>
+        <div className="overflow-auto"><table className="w-full text-[12px]"><thead><tr className="text-left muted"><th className="py-1.5 font-normal">Vehicles</th><th className="font-normal">Events/s</th><th className="font-normal">µs/event</th><th className="font-normal">p99 µs</th><th className="font-normal">× real time</th><th className="font-normal">KB/vehicle</th></tr></thead>
+          <tbody>{res.map(r => <tr key={r.vehicles} className="border-t border-stone-100 tabular-nums"><td className="py-1.5 font-medium">{num(r.vehicles)}</td><td>{num(r.events_per_s)}</td><td>{r.us_per_event}</td><td>{r.p99_us}</td><td>{r.realtime_factor}×</td><td>{r.kb_per_vehicle}</td></tr>)}</tbody></table>
+          <div className="text-xs mt-3 leading-relaxed" style={{ color: "#44403c" }}>{num(biggest.vehicles)} vehicles reporting once a second need {num(biggest.vehicles)} events/s. The pipeline handled {num(biggest.events_per_s)} ({biggest.realtime_factor}× real time) on {biggest.workers} worker{biggest.workers > 1 ? "s" : ""}. Vehicles are partitioned across workers by key, like Kafka partitions, so adding workers adds throughput.</div></div>
+      </div>}
+      {scale && scale.error && <div className="mt-3 text-xs text-red-600">{scale.error}</div>}
+      {!res.length && !(scale && scale.running) && <div className="text-sm muted mt-5">Run the test to see throughput across fleet sizes. It uses separate processes, so the live dashboard keeps working (it will be a little slower while the test runs).</div>}
+    </section>
+  </div>);
+}
+
 /* ---------------------------------------------------------------------- app ---- */
 function App() {
-  const { vehicles: liveVehicles, incidents: liveIncidents, summary, live } = useFleet();
+  const { vehicles: liveVehicles, incidents: liveIncidents, summary, live, zones } = useFleet();
   const [tab, setTab] = useState("live");
-  const [zones, setZones] = useState([]);
   const [stations, setStations] = useState([]);
   const [selected, setSelected] = useState(null);
   const [detail, setDetail] = useState(null);
@@ -410,26 +647,63 @@ function App() {
   const [replayTs, setReplayTs] = useState(null);
   const [replay, setReplay] = useState(null);
   const [playing, setPlaying] = useState(false);
+  const [drawMode, setDrawMode] = useState(null);
+  const [drawKind, setDrawKind] = useState("restricted");
+  const [drawName, setDrawName] = useState("");
+  const [toast, setToast] = useState("");
+  const [dsel, setDsel] = useState(null);
+  const drawApi = useRef(null);
+  const big = !!(summary && summary.largeFleet);
 
-  useEffect(() => { fetch("/api/zones").then(r => r.json()).then(setZones); fetch("/api/stations").then(r => r.json()).then(setStations); }, []);
+  useEffect(() => { api("/api/stations").then(setStations); }, []);
   useEffect(() => {
-    const tick = () => { setNow(Date.now()); fetch("/api/timeline").then(r => r.json()).then(setTl).catch(() => {}); fetch("/api/accuracy").then(r => r.json()).then(setAcc).catch(() => {}); };
+    const tick = () => { setNow(Date.now()); api("/api/timeline").then(setTl).catch(() => {}); api("/api/accuracy").then(setAcc).catch(() => {}); };
     tick(); const t = setInterval(tick, 5000); return () => clearInterval(t);
   }, []);
+  useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(""), 4500); return () => clearTimeout(t); }, [toast]);
 
+  // forecasts for the Forecast tab: live stream for small fleets, top-50 poll for large ones
+  const topList = usePoll("/api/vehicles?limit=50", 5000, tab === "forecast" && big);
+  const fvehicles = useMemo(() => big ? Object.fromEntries((topList || []).map(v => [v.deviceId, v])) : liveVehicles, [big, topList, liveVehicles]);
   const horizonMin = tl ? Math.round(tl.horizon_s / 6) / 10 : 10;
-  const topUrgent = useMemo(() => { const r = Object.values(liveVehicles).filter(v => v.forecast).sort((a, b) => urgency(a) - urgency(b)); return r.length ? r[0].deviceId : null; }, [liveVehicles]);
-  const fcSel = selected || topUrgent;                       // the forecast tab always shows a vehicle
+  const topUrgent = useMemo(() => { const r = Object.values(fvehicles).filter(v => v.forecast).sort((a, b) => urgency(a) - urgency(b)); return r.length ? r[0].deviceId : null; }, [fvehicles]);
+  const fcSel = selected || topUrgent;
 
-  useEffect(() => { if (!selected) return setDetail(null); fetch("/api/vehicles/" + selected).then(r => r.json()).then(setDetail).catch(() => {}); }, [selected, liveVehicles[selected] && Math.floor(liveVehicles[selected].ts / 5)]);
+  useEffect(() => { if (!selected) return setDetail(null); const go = () => api("/api/vehicles/" + selected).then(setDetail).catch(() => {}); go(); const t = setInterval(go, 5000); return () => clearInterval(t); }, [selected]);
   const histId = tab === "forecast" ? fcSel : null;
-  useEffect(() => { if (!histId) return setHist(null); const go = () => fetch("/api/vehicles/" + histId + "/history?minutes=30").then(r => r.json()).then(setHist).catch(() => {}); go(); const t = setInterval(go, 10000); return () => clearInterval(t); }, [histId]);
-  useEffect(() => { if (replayTs == null) return setReplay(null); const t = setTimeout(() => fetch("/api/replay?ts=" + replayTs).then(r => r.json()).then(setReplay).catch(() => {}), 100); return () => clearTimeout(t); }, [replayTs]);
+  useEffect(() => { if (!histId) return setHist(null); const go = () => api("/api/vehicles/" + histId + "/history?minutes=30").then(setHist).catch(() => {}); go(); const t = setInterval(go, 10000); return () => clearInterval(t); }, [histId]);
+  useEffect(() => { if (replayTs == null) return setReplay(null); const t = setTimeout(() => api("/api/replay?ts=" + replayTs).then(setReplay).catch(() => {}), 100); return () => clearTimeout(t); }, [replayTs]);
   useEffect(() => {
     if (!playing) return;
     const t = setInterval(() => setReplayTs(p => { if (p == null) return p; const n = p + 5; if (tl && n >= tl.end - 2) { setPlaying(false); return null; } return n; }), 500);
     return () => clearInterval(t);
   }, [playing, tl && tl.end]);
+
+  // drivers tab
+  const lb = usePoll("/api/drivers?limit=10", 4000, tab === "drivers");
+  const worstId = lb ? ((lb.worst.length ? lb.worst : [...lb.best].reverse())[0] || {}).deviceId : null;
+  const dId = dsel || worstId;
+  const card = usePoll(dId ? "/api/drivers/" + dId : null, 4000, tab === "drivers" && !!dId);
+
+  // pipeline tab
+  const alerts = usePoll("/api/alerts/status", 3000, tab === "pipeline");
+  const [scaleFast, setScaleFast] = useState(false);
+  const scale = usePoll("/api/scale/status", scaleFast ? 1500 : 6000, tab === "pipeline");
+  useEffect(() => { setScaleFast(!!(scale && scale.running)); }, [scale && scale.running]);
+  const prevRecv = useRef(null); const [ingest, setIngest] = useState(0);
+  useEffect(() => { if (!summary) return; const p = prevRecv.current; if (p && summary.now > p.t) setIngest(Math.round((summary.received - p.n) / (summary.now - p.t))); prevRecv.current = { n: summary.received, t: summary.now }; }, [summary && summary.received]);
+  const runScale = async body => { const r = await fetch("/api/scale/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); return r.json(); };
+  const sendTest = async () => { await fetch("/api/alerts/test", { method: "POST" }); setToast("Test alert sent"); };
+
+  // zones
+  const saveZone = useCallback(async spec => {
+    setDrawMode(null);
+    const r = await fetch("/api/zones", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: drawName.trim() || (drawKind === "restricted" ? "Restricted zone" : "Allowed area"), kind: drawKind, ...spec }) });
+    const j = await r.json();
+    setToast(r.ok ? `Zone "${j.zone.name}" is active` + (j.triggered ? ` · ${j.triggered} vehicle${j.triggered > 1 ? "s" : ""} flagged now` : "") : (j.detail || "Could not save zone"));
+    if (r.ok) setDrawName("");
+  }, [drawName, drawKind]);
+  const deleteZone = async id => { const r = await fetch("/api/zones/" + id, { method: "DELETE" }); setToast(r.ok ? "Zone removed" : "Could not remove zone"); };
 
   const inReplay = replayTs != null && replay;
   const vehicles = useMemo(() => {
@@ -443,37 +717,47 @@ function App() {
   const n = t => Object.values(counts[t] || {}).reduce((a, b) => a + b, 0);
   const avg = summary ? summary.avgRisk : null;
   const avgLevel = avg == null ? "low" : levelOf(avg);
-  const sel = selected ? vehicles[selected] : null;
+  const base = selected ? vehicles[selected] : null;
+  const sel = base && !inReplay && detail && detail.deviceId === selected ? { ...base, ...detail } : base;
   const hour = [["Speeding", "overspeed"], ["Zone violations", "geofence"], ["Engine heat", "engine_temp"], ["Hard braking", "harsh_braking"]];
   const tabBtn = (id, label) => <button onClick={() => setTab(id)} className={"px-4 py-1.5 rounded-full text-[13px] " + (tab === id ? "bg-stone-900 text-white" : "text-stone-600 hover:bg-stone-100")}>{label}</button>;
 
   return (<div className="max-w-[1280px] mx-auto px-5 py-6 space-y-5">
     <header className="flex items-center justify-between gap-4">
       <div className="flex items-center gap-2.5"><div className="w-7 h-7 rounded-lg bg-stone-900 text-white text-xs font-semibold flex items-center justify-center">FG</div><span className="font-semibold">Fleet Guardian</span></div>
-      <nav className="flex items-center gap-1 p-1 rounded-full bg-white border border-stone-200">{tabBtn("live", "Live")}{tabBtn("forecast", "Forecast")}</nav>
+      <nav className="flex items-center gap-1 p-1 rounded-full bg-white border border-stone-200">{tabBtn("live", "Live")}{tabBtn("forecast", "Forecast")}{tabBtn("drivers", "Drivers")}{tabBtn("pipeline", "Pipeline")}</nav>
       <div className="flex items-center gap-2 text-[13px] muted w-24 justify-end"><span className={"w-2 h-2 rounded-full " + (live ? "bg-emerald-500" : "bg-red-500")}></span>{inReplay ? "Replay" : live ? "Live" : "Reconnecting…"}</div>
     </header>
+    {toast && <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[2000] px-4 py-2.5 rounded-full bg-stone-900 text-white text-[13px] shadow-lg">{toast}</div>}
 
-    {tab === "forecast" ? <ForecastTab vehicles={liveVehicles} acc={acc} hist={hist} sel={fcSel} setSelected={setSelected} horizonMin={horizonMin} replayTs={replayTs} replay={replay} summary={summary} /> : <>
+    {tab === "forecast" ? <ForecastTab vehicles={fvehicles} acc={acc} hist={hist} sel={fcSel} setSelected={setSelected} horizonMin={horizonMin} replayTs={replayTs} replay={replay} summary={summary} big={big} />
+    : tab === "drivers" ? <DriversTab lb={lb} card={card} sel={dId} setSel={setDsel} />
+    : tab === "pipeline" ? <PipelineTab summary={summary} alerts={alerts} scale={scale} onTest={sendTest} onRun={runScale} ingest={ingest} />
+    : <>
     <section className="panel grid grid-cols-2 md:grid-cols-4 divide-x divide-stone-200">
-      <Stat label="Vehicles" value={summary ? summary.totalVehicles : "–"} hint="in your fleet" />
-      <Stat label="On the road" value={summary ? summary.activeVehicles : "–"} hint="reporting right now" />
-      <Stat label="Need attention" value={summary ? summary.criticalVehicles : "–"} hint="had a critical alert, last 30 min" color={summary && summary.criticalVehicles ? "#dc2626" : null} />
+      <Stat label="Vehicles" value={summary ? num(summary.totalVehicles) : "–"} hint="in your fleet" />
+      <Stat label="On the road" value={summary ? num(summary.activeVehicles) : "–"} hint="reporting right now" />
+      <Stat label="Need attention" value={summary ? num(summary.criticalVehicles) : "–"} hint="had a critical alert, last 30 min" color={summary && summary.criticalVehicles ? "#dc2626" : null} />
       <Stat label="Fleet safety" value={avg == null ? "–" : Math.round(100 - avg)} hint={avg == null ? "" : "out of 100 · " + LEVELS[avgLevel].label} color={LEVELS[avgLevel].color} />
     </section>
 
     <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-      <div className={"panel lg:col-span-2 h-[580px] flex flex-col overflow-hidden " + (inReplay ? "replay" : "")}>
-        <div className="flex-1 min-h-0 p-1.5"><FleetMap vehicles={vehicles} zones={zones} stations={stations} selected={selected} onSelect={setSelected} trail={!inReplay && detail && detail.trail} /></div>
-        <TimeMachine tl={tl} replayTs={replayTs} setReplayTs={setReplayTs} playing={playing} setPlaying={setPlaying} />
+      <div className={"panel lg:col-span-2 h-[580px] flex flex-col overflow-hidden relative " + (inReplay ? "replay" : "")}>
+        <div className="flex-1 min-h-0 p-1.5 relative">
+          <FleetMap vehicles={vehicles} zones={zones} stations={stations} selected={selected} onSelect={setSelected} trail={!inReplay && detail && detail.trail}
+            drawMode={drawMode} onDraw={saveZone} onCancelDraw={() => setDrawMode(null)} drawApi={drawApi} />
+        </div>
+        <ZoneTool zones={zones} mode={drawMode} setMode={setDrawMode} kind={drawKind} setKind={setDrawKind} name={drawName} setName={setDrawName} onDelete={deleteZone} drawApi={drawApi} />
+        {big ? <div className="px-4 py-3 text-xs muted border-t border-stone-100">Time machine is off for large fleets ({num(summary.totalVehicles)} vehicles). Vehicles are shown as dots.</div>
+             : <TimeMachine tl={tl} replayTs={replayTs} setReplayTs={setReplayTs} playing={playing} setPlaying={setPlaying} />}
       </div>
       <div className={"panel h-[580px] overflow-auto " + (inReplay ? "replay" : "")}>
         {sel ? <Detail v={sel} detail={detail} limits={summary && summary.limits} onBack={() => setSelected(null)} now={now} /> :
           <div className="p-5">
             {inReplay && <div className="rounded-xl p-3 mb-4 text-[13px]" style={{ background: "#eef2ff", color: INDIGO }}>Replaying <b>{clock(replayTs)}</b>. Open the Forecast tab to compare what we predicted with what happened.</div>}
             <div className="text-[13px] font-medium">Vehicles</div>
-            <div className="text-xs muted mb-3">Highest risk first. Select one for details.</div>
-            <div className="divide-y divide-stone-100">{list.map(v => { const st = status(v); return (
+            <div className="text-xs muted mb-3">{big ? "Top 50 of " + num(list.length) + " by risk. " : "Highest risk first. "}Select one for details.</div>
+            <div className="divide-y divide-stone-100">{list.slice(0, 50).map(v => { const st = status(v); return (
               <div key={v.deviceId} onClick={() => setSelected(v.deviceId)} className="flex items-center justify-between py-2.5 cursor-pointer hover:bg-stone-50 -mx-2 px-2 rounded-lg">
                 <div><div className="text-sm font-medium">{v.deviceId}</div><div className="text-xs" style={{ color: TONE[st.tone] }}>{v.replay ? Math.round(v.speed) + " km/h" : st.text}</div></div>
                 <div className="flex items-center gap-3">{!v.replay && <span className="text-xs muted tabular-nums text-right">{Math.round(v.speed)}<span className="opacity-60">/{Math.round(v.speedLimit || 0)}</span> km/h</span>}<Pill level={v.riskLevel} score={v.riskScore} /></div></div>); })}</div>
@@ -489,7 +773,7 @@ function App() {
       </div>
       <div className="max-h-[320px] overflow-auto divide-y divide-stone-100 mt-2">
         {shown.length === 0 && <div className="text-sm muted py-6 text-center">Nothing to report. All quiet.</div>}
-        {shown.map(i => (
+        {shown.slice(0, 80).map(i => (
           <div key={i.id} onClick={() => setSelected(i.deviceId)} className="flex items-center gap-3 py-2.5 cursor-pointer hover:bg-stone-50 -mx-2 px-2 rounded-lg">
             <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ background: i.severity === "critical" ? "#dc2626" : "#d97706" }}></span>
             <span className="text-sm font-medium w-20 flex-shrink-0">{i.deviceId}</span>

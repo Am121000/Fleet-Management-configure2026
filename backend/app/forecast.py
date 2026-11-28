@@ -63,13 +63,15 @@ class VehicleForecaster:
         self.last_pos: Optional[Tuple[float, float]] = None
         self.first_ts: Optional[float] = None
         self.counts: Dict[str, List[float]] = {}                 # type -> [decayed count, last t]
+        self.last_fuel_t = -1e18
+        self.on_incident = None                                   # fleet-level aggregate hook
 
     # -- ingest ------------------------------------------------------------
     def update(self, ev: dict, incidents: List[dict]) -> None:
         t = ev["ts"]
         if self.first_ts is None:
             self.first_ts = t
-        if ev.get("temp") is not None and (not self.temp or t - self.temp[-1][0] >= 1.0):
+        if ev.get("temp") is not None and (not self.temp or t - self.temp[-1][0] >= self.cfg.temp_sample_s):
             self.temp.append((t, ev["temp"]))
         while self.temp and t - self.temp[0][0] > self.cfg.temp_window_s:
             self.temp.popleft()
@@ -79,13 +81,16 @@ class VehicleForecaster:
             if d < 5000:
                 self.cum_m += d
         self.last_pos = pos
-        if ev.get("fuel") is not None:
+        if ev.get("fuel") is not None and t - self.last_fuel_t >= self.cfg.fuel_sample_s:
+            self.last_fuel_t = t
             self.fuel.append((t, ev["fuel"], self.cum_m))
         while self.fuel and t - self.fuel[0][0] > self.cfg.fuel_window_s:
             self.fuel.popleft()
         for inc in incidents:
             if inc["severity"] != "info" and inc["type"] in LABEL:
                 self._bump(inc["type"], t)
+                if self.on_incident is not None:
+                    self.on_incident(inc["type"], t)
 
     def _bump(self, typ: str, t: float) -> None:
         cur = self.counts.get(typ)
@@ -223,16 +228,29 @@ class FleetForecaster:
         self.cfg, self.rcfg = cfg, rcfg
         self.stations = stations if stations is not None else DEFAULT_STATIONS
         self.v: Dict[str, VehicleForecaster] = {}
+        self.fleet: Dict[str, List[float]] = {}                  # fleet-wide decayed incident counts (O(1) updates)
 
     def vehicle(self, device: str) -> VehicleForecaster:
         if device not in self.v:
-            self.v[device] = VehicleForecaster(self.cfg)
+            vf = VehicleForecaster(self.cfg)
+            vf.on_incident = self._fleet_bump
+            self.v[device] = vf
         return self.v[device]
+
+    def _fleet_decayed(self, typ: str, now: float) -> float:
+        cur = self.fleet.get(typ)
+        return 0.0 if not cur else cur[0] * math.exp(-max(0.0, now - cur[1]) / self.cfg.rate_tau_s)
+
+    def _fleet_bump(self, typ: str, t: float) -> None:
+        self.fleet[typ] = [self._fleet_decayed(typ, t) + 1.0, t]
+
+    def update(self, device: str, ev: dict, incidents: List[dict]) -> None:
+        self.vehicle(device).update(ev, incidents)
 
     def predict(self, device: str, now: float, score_now: float, score_fn, count_fn=None) -> dict:
         vf = self.vehicle(device)
         temp = vf.temp_forecast(self.rcfg.temp_warn_c, self.rcfg.temp_critical_c)
         n = max(1, len(self.v))
-        prior = {t: sum(x._decayed(t, now) for x in self.v.values()) / n for t in LABEL}
+        prior = {t: self._fleet_decayed(t, now) / n for t in LABEL}      # fleet mean, maintained incrementally
         return {"risk": vf.risk_forecast(now, score_now, score_fn, temp, self.rcfg, count_fn, prior), "temp": temp,
                 "fuel": vf.fuel_forecast(self.stations)}

@@ -38,6 +38,7 @@ def test_websocket_stream(tmp_path):
     with client(tmp_path) as c:
         with c.websocket_connect("/ws") as ws:
             assert ws.receive_json()["type"] == "snapshot"
+            assert ws.receive_json()["type"] == "zones"
             c.post("/api/ingest", json=ev(0, 120))
             types = {ws.receive_json()["type"], ws.receive_json()["type"]}
             assert types == {"vehicle", "incident"}

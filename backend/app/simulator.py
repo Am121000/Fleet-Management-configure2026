@@ -137,7 +137,7 @@ class RoadVehicle(BaseVehicle):
         super().__init__(idx, rng)
         self.net = net
         self.cruise = rng.uniform(0.72, 0.92)              # fraction of the limit this driver cruises at
-        nodes = [n for n in net.drive_nodes() if net.center_dist[n] < 5500]
+        nodes = net.start_nodes(5500)
         self.a = rng.choice(nodes)
         self.came_from: Optional[int] = None
         self.route: List[int] = []
@@ -225,7 +225,14 @@ class RoadVehicle(BaseVehicle):
         return la + (lb - la) * t, lo + (ob - lo) * t
 
 
-def build_fleet(n: int, seed: int, network: Optional[RoadNetwork] = None) -> List[BaseVehicle]:
+def build_fleet(n: int, seed: int, network: Optional[RoadNetwork] = None,
+                indices: Optional[List[int]] = None) -> List[BaseVehicle]:
+    """Build n vehicles. With `indices`, build only those vehicles (for partitioned load tests); their seeds are
+    derived from (seed, index) so every partition is reproducible and independent."""
+    if indices is not None:
+        mk = (lambda i: RoadVehicle(i, random.Random(seed * 1_000_003 + i), network)) if network is not None \
+            else (lambda i: FreeVehicle(i, random.Random(seed * 1_000_003 + i)))
+        return [mk(i) for i in indices]
     rng = random.Random(seed)
     if network is not None:
         return [RoadVehicle(i, random.Random(rng.random()), network) for i in range(n)]

@@ -5,6 +5,7 @@ Risk is computed from episodes inside a rolling window, with a cap per signal.
 """
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
@@ -81,6 +82,14 @@ class VehicleState:
         self.limit: float = 0.0
         self.score = 0.0
         self.explanation: List[dict] = []
+        # session driving stats for driver scorecards
+        self.distance_m = 0.0
+        self.active_s = 0.0
+        self.over_s = 0.0                        # seconds spent more than 3 km/h over the limit
+        self.st: Dict[str, object] = {"overspeed": 0, "closed": 0, "excess_sum": 0.0, "roads": {}, "brake": 0,
+                                      "brake_junction": 0, "geofence": 0, "zones": {}, "engine": 0}
+        self.fc_cache: Optional[dict] = None
+        self.fc_ts = -1e18
 
 
 class FleetEngine:
@@ -134,7 +143,7 @@ class FleetEngine:
         return round(total, 1), parts
 
     # -- main entry ------------------------------------------------------
-    def process(self, ev: dict) -> Tuple[dict, List[dict]]:
+    def process(self, ev: dict, forecast: bool = True) -> Tuple[dict, List[dict]]:
         c = self.cfg
         vs = self.vehicles.setdefault(ev["deviceId"], VehicleState(ev["deviceId"]))
         prev = vs.last
@@ -155,14 +164,28 @@ class FleetEngine:
         crit_excess = min(c.overspeed_critical_excess, 0.6 * limit)       # 30 km/h over, or 60% over a low limit
         road_name = road["name"] if road and road["name"] else None
         excess = ev["speed"] - limit
+        if prev is not None:                                              # distance driven and time over the limit
+            dt0 = ts - prev["ts"]
+            if 0 < dt0 <= 30:
+                d = math.hypot((ev["lat"] - prev["lat"]) * 110540.0,
+                               (ev["lon"] - prev["lon"]) * 111320.0 * math.cos(math.radians(ev["lat"])))
+                if d < 5000:
+                    vs.distance_m += d
+                vs.active_s += dt0
+                if excess > 3.0:
+                    vs.over_s += dt0
         if excess > 0:
             if vs.overspeed is None:
                 crit = excess >= crit_excess
-                vs.overspeed = {"type": "overspeed", "ts": ts, "peak_excess": excess, "critical": crit, "limit": limit}
+                key = road_name or (("%s road" % road["cls"]) if road else "unmapped road")
+                vs.overspeed = {"type": "overspeed", "ts": ts, "peak_excess": excess, "critical": crit, "limit": limit,
+                                "road": key}
                 vs.episodes.append(vs.overspeed)
+                vs.st["overspeed"] += 1
+                vs.st["roads"].setdefault(key, [0, limit, 0.0])[0] += 1
                 emit("overspeed", "critical" if crit else "warning",
                      "Overspeed: %.0f km/h (limit %g)" % (ev["speed"], limit),
-                     {"speed": ev["speed"], "limit": limit, "road": road_name})
+                     {"speed": ev["speed"], "limit": limit, "road": road_name, "cls": road["cls"] if road else None})
             else:
                 vs.overspeed["peak_excess"] = max(vs.overspeed["peak_excess"], excess)
                 if excess >= crit_excess and not vs.overspeed["critical"]:
@@ -170,6 +193,10 @@ class FleetEngine:
                     emit("overspeed", "critical", "Overspeed escalated: %.0f km/h" % ev["speed"],
                          {"speed": ev["speed"], "limit": limit, "road": road_name, "escalation": True})
         elif vs.overspeed is not None and excess <= -c.hysteresis:
+            ep = vs.overspeed
+            vs.st["closed"] += 1
+            vs.st["excess_sum"] += ep["peak_excess"]
+            vs.st["roads"].setdefault(ep["road"], [0, ep["limit"], 0.0])[2] += ep["peak_excess"]
             vs.overspeed = None
 
         # Engine temperature
@@ -180,6 +207,7 @@ class FleetEngine:
                 if vs.temp_episode is None:
                     vs.temp_episode = {"type": "engine_temp", "ts": ts, "level": level, "peak": t}
                     vs.episodes.append(vs.temp_episode)
+                    vs.st["engine"] += 1
                 else:
                     vs.temp_episode["level"] = level
                     vs.temp_episode["peak"] = max(vs.temp_episode["peak"], t)
@@ -202,12 +230,28 @@ class FleetEngine:
                 if decel >= c.harsh_brake_kmh_per_s and ts - vs.last_brake_ts >= c.harsh_brake_cooldown_s:
                     vs.last_brake_ts = ts
                     vs.episodes.append({"type": "harsh_braking", "ts": ts})
+                    at_j = bool(self.roads and self.roads.junction_near(ev["lat"], ev["lon"]))
+                    vs.st["brake"] += 1
+                    if at_j:
+                        vs.st["brake_junction"] += 1
                     emit("harsh_braking", "critical" if decel >= 2 * c.harsh_brake_kmh_per_s else "warning",
                          "Harsh braking: %.0f to %.0f km/h in %.1fs" % (prev["speed"], ev["speed"], dt),
-                         {"from": prev["speed"], "to": ev["speed"], "decel_kmh_s": round(decel, 1)})
+                         {"from": prev["speed"], "to": ev["speed"], "decel_kmh_s": round(decel, 1), "atJunction": at_j})
 
         # Geofence
-        transitions, inside = self.geo.update(dev, ev["lat"], ev["lon"])
+        self._geofence_step(vs, ev, ts, emit)
+
+        vs.episodes = [e for e in vs.episodes if ts - e["ts"] <= c.window_s]
+        vs.last = ev
+        vs.score, vs.explanation = self.score(vs, ts)
+        for inc in incidents:
+            inc["score_after"] = vs.score
+        self.fc.update(dev, ev, incidents)
+        return self.snapshot(vs, forecast), incidents
+
+    # -- geofences -------------------------------------------------------------
+    def _geofence_step(self, vs: VehicleState, ev: dict, ts: float, emit) -> None:
+        transitions, inside = self.geo.update(vs.device, ev["lat"], ev["lon"])
         vs.zones_inside = inside
         for tr in transitions:
             z: Zone = tr["zone"]
@@ -217,6 +261,8 @@ class FleetEngine:
                 ep = {"type": "geofence", "ts": ts, "zone_id": z.id, "zone_name": z.name}
                 vs.episodes.append(ep)
                 vs.geo_open[z.id] = ep
+                vs.st["geofence"] += 1
+                vs.st["zones"][z.name] = vs.st["zones"].get(z.name, 0) + 1
                 emit("geofence", "critical" if z.kind == "restricted" else "warning",
                      ("Entered restricted zone: %s" if z.kind == "restricted" else "Left allowed area: %s") % z.name,
                      {"zone_id": z.id, "zone": z.name, "event": tr["event"], "kind": z.kind})
@@ -225,16 +271,47 @@ class FleetEngine:
                 emit("geofence_info", "info", "%s %s" % ("Entered" if tr["event"] == "enter" else "Left", z.name),
                      {"zone_id": z.id, "zone": z.name, "event": tr["event"], "kind": z.kind})
 
-        vs.episodes = [e for e in vs.episodes if ts - e["ts"] <= c.window_s]
-        vs.last = ev
-        vs.score, vs.explanation = self.score(vs, ts)
-        for inc in incidents:
-            inc["score_after"] = vs.score
-        self.fc.vehicle(dev).update(ev, incidents)
-        return self.snapshot(vs), incidents
+    def set_zones(self, zones: List[Zone]) -> None:
+        """Replace the active geofences (zones drawn or deleted at runtime)."""
+        self.zones = zones
+        self.geo.set_zones(zones)
+        ids = {z.id for z in zones}
+        for vs in self.vehicles.values():
+            vs.geo_open = {k: v for k, v in vs.geo_open.items() if k in ids}
 
-    def snapshot(self, vs: VehicleState) -> dict:
+    def refresh_geofences(self, now: float) -> List[dict]:
+        """Re-evaluate every vehicle's last position against the current zones, so a new zone takes effect instantly."""
+        out: List[dict] = []
+        for vs in self.vehicles.values():
+            ev = vs.last
+            if not ev:
+                continue
+            found: List[dict] = []
+
+            def emit(type_: str, severity: str, title: str, detail: dict, _ev=ev, _d=vs.device):
+                found.append({"deviceId": _d, "ts": now, "type": type_, "severity": severity, "title": title,
+                              "detail": detail, "lat": _ev["lat"], "lon": _ev["lon"]})
+
+            self._geofence_step(vs, ev, now, emit)
+            if found:
+                vs.score, vs.explanation = self.score(vs, max(now, ev["ts"]))
+                for inc in found:
+                    inc["score_after"] = vs.score
+                out.extend(found)
+        return out
+
+    def snapshot(self, vs: VehicleState, forecast: bool = True) -> dict:
         ev = vs.last or {}
+        fc = None
+        if ev and forecast:
+            refresh = self.fc.cfg.forecast_refresh_s
+            if vs.fc_cache is not None and refresh > 0 and ev["ts"] - vs.fc_ts < refresh:
+                fc = vs.fc_cache                                   # recent enough: reuse
+            else:
+                fc = self.fc.predict(
+                    vs.device, ev["ts"], vs.score, lambda t: self.score(vs, t),
+                    lambda t: sum(1 for e in vs.episodes if t - e["ts"] <= self.cfg.window_s))
+                vs.fc_cache, vs.fc_ts = fc, ev["ts"]
         return {
             "deviceId": vs.device, "ts": ev.get("ts"), "lat": ev.get("lat"), "lon": ev.get("lon"),
             "speed": ev.get("speed"), "engineTemperature": ev.get("temp"), "fuelLevel": ev.get("fuel"),
@@ -244,7 +321,5 @@ class FleetEngine:
             "violations": [e["zone_name"] for e in vs.geo_open.values()],
             "road": vs.road["name"] if vs.road and vs.road["name"] else None,
             "speedLimit": vs.limit or self.cfg.speed_limit_kmh,
-            "forecast": self.fc.predict(
-                vs.device, ev["ts"], vs.score, lambda t: self.score(vs, t),
-                lambda t: sum(1 for e in vs.episodes if t - e["ts"] <= self.cfg.window_s)) if ev else None,
+            "forecast": fc,
         }

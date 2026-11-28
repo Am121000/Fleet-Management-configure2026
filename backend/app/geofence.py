@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import uuid
 from typing import Dict, List, Optional, Tuple
 
 DEFAULT_ZONES = [
@@ -55,6 +56,43 @@ class Zone:
         return _in_polygon(lat, lon, self.points)
 
 
+MIN_RADIUS_M, MAX_RADIUS_M, MAX_POINTS = 30.0, 25000.0, 200
+
+
+def _coord(p) -> List[float]:
+    lat, lon = float(p[0]), float(p[1])
+    if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError("coordinate out of range")
+    return [round(lat, 6), round(lon, 6)]
+
+
+def parse_zone(payload: dict) -> dict:
+    """Validate a user-drawn zone and return the spec to store. Raises ValueError with a readable message."""
+    if not isinstance(payload, dict):
+        raise ValueError("zone must be an object")
+    kind = payload.get("kind")
+    if kind not in ("restricted", "allowed"):
+        raise ValueError("kind must be 'restricted' or 'allowed'")
+    name = str(payload.get("name") or "").strip()[:60] or "Custom zone"
+    spec = {"id": "zone-" + uuid.uuid4().hex[:8], "name": name, "kind": kind, "custom": True}
+    try:
+        if payload.get("shape") == "circle":
+            radius = float(payload["radius_m"])
+            if not (MIN_RADIUS_M <= radius <= MAX_RADIUS_M):
+                raise ValueError("radius must be between %d m and %d km" % (MIN_RADIUS_M, MAX_RADIUS_M // 1000))
+            spec.update(shape="circle", center=_coord(payload["center"]), radius_m=round(radius, 1))
+        elif payload.get("shape") == "polygon":
+            pts = [_coord(p) for p in payload["points"]]
+            if not (3 <= len(pts) <= MAX_POINTS):
+                raise ValueError("a polygon needs between 3 and %d points" % MAX_POINTS)
+            spec.update(shape="polygon", points=pts)
+        else:
+            raise ValueError("shape must be 'circle' or 'polygon'")
+    except (KeyError, TypeError, IndexError) as exc:
+        raise ValueError("missing or malformed field: %s" % exc)
+    return spec
+
+
 def load_zones(path: str = "") -> List[Zone]:
     data = DEFAULT_ZONES
     if path:
@@ -70,6 +108,13 @@ class GeofenceTracker:
         self.zones = zones
         self._inside: Dict[str, Dict[str, bool]] = {}
 
+    def set_zones(self, zones: List[Zone]) -> None:
+        self.zones = zones
+        ids = {z.id for z in zones}
+        for state in self._inside.values():
+            for zid in [k for k in state if k not in ids]:
+                del state[zid]
+
     def update(self, device: str, lat: float, lon: float) -> Tuple[List[dict], List[str]]:
         """Returns (transitions, zone_ids_currently_inside).
 
@@ -83,7 +128,8 @@ class GeofenceTracker:
         for z in self.zones:
             now_in = z.contains(lat, lon)
             state[z.id] = now_in
-            was_in = prev[z.id] if prev is not None else (True if z.kind == "allowed" else False)
+            # a zone unseen by this vehicle (new, or first sighting) assumes: outside restricted zones, inside allowed ones
+            was_in = prev.get(z.id, z.kind == "allowed") if prev is not None else (z.kind == "allowed")
             if now_in and not was_in:
                 transitions.append({"zone": z, "event": "enter"})
             elif was_in and not now_in:

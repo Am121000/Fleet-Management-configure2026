@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import json
 import logging
 import os
+import subprocess
+import sys
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -14,11 +18,13 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket,
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from .alerts import AlertPublisher
 from .config import Settings
+from .drivers import DriverDirectory, leaderboard, rank_cards, scorecard
 from .engine import FleetEngine, ValidationError, normalize, risk_level
 from .forecast import load_stations
+from .geofence import Zone, load_zones, parse_zone
 from .roads import load_roads
-from .geofence import load_zones
 from .simulator import build_fleet, tick
 from .store import Store, accuracy, pair_forecasts, temp_eta_accuracy
 
@@ -26,6 +32,9 @@ log = logging.getLogger("fleet")
 logging.basicConfig(level=logging.INFO)
 
 FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
+LOADTEST = Path(__file__).resolve().parents[1] / "scripts" / "loadtest.py"
+LEAN_THRESHOLD = 150          # above this many vehicles the dashboard stream switches to lean, batched updates
+MAX_CUSTOM_ZONES = 50
 
 
 class Hub:
@@ -33,10 +42,13 @@ class Hub:
         self.clients: List[WebSocket] = []
 
     async def broadcast(self, msg: dict):
+        if not self.clients:
+            return
+        text = json.dumps(msg)
         dead = []
         for ws in self.clients:
             try:
-                await ws.send_text(json.dumps(msg))
+                await ws.send_text(text)
             except Exception:
                 dead.append(ws)
         for ws in dead:
@@ -44,22 +56,36 @@ class Hub:
                 self.clients.remove(ws)
 
 
+def lean(v: dict) -> dict:
+    """Small per-vehicle record for large fleets (full detail is fetched on demand)."""
+    return {"deviceId": v["deviceId"], "ts": v["ts"], "lat": v["lat"], "lon": v["lon"], "speed": v["speed"],
+            "riskScore": v["riskScore"], "riskLevel": v["riskLevel"], "speedLimit": v["speedLimit"],
+            "overspeeding": v["overspeeding"], "lean": True}
+
+
 class App:
     """Holds the shared state so tests can build isolated instances."""
 
     def __init__(self, settings: Settings):
         self.s = settings
-        self.zones = load_zones(settings.zones_file)
+        self.store = Store(settings.db_path, telemetry_every_s=settings.telemetry_store_every_s,
+                           forecast_every_s=settings.forecast.log_every_s)
+        self.base_zones = load_zones(settings.zones_file)
+        self.zones: List[Zone] = list(self.base_zones) + [Zone(z) for z in self.store.list_zones()]
         self.stations = load_stations(settings.stations_file)
         self.roads = None if settings.roads_file == "none" else load_roads(settings.roads_file)
         self.engine = FleetEngine(settings.risk, self.zones, settings.forecast, self.stations, self.roads)
-        self.last_log: dict = {}
-        self.store = Store(settings.db_path)
+        self.drivers = DriverDirectory(settings.drivers_file)
+        self.alerts = AlertPublisher(settings.kafka, settings.alerts_topic, settings.alerts_min_severity)
         self.hub = Hub()
         self.stats = {"received": 0, "rejected": 0, "started": time.time()}
         self.last_error: Optional[str] = None
         self.kafka_status: dict = {"connected": False, "error": None}
+        self.pending: dict = {}                       # coalesced vehicle updates for large fleets
+        self._lb_cache = (0.0, [])
+        self.scale: dict = {"proc": None, "out": None, "plan": None, "started": None, "error": None}
 
+    # -- ingestion ---------------------------------------------------------------------------
     async def handle(self, raw: dict) -> Optional[dict]:
         try:
             ev = normalize(raw)
@@ -69,36 +95,124 @@ class App:
             self.last_error = str(exc)
             return None
         self.stats["received"] += 1
-        self.store.add_telemetry(ev, vehicle["riskScore"])
+        self.store.buffer_telemetry(ev, vehicle["riskScore"])
         fc = vehicle.get("forecast")
-        if fc and ev["ts"] - self.last_log.get(ev["deviceId"], -1e9) >= self.s.forecast.log_every_s:
-            self.last_log[ev["deviceId"]] = ev["ts"]
-            self.store.add_forecast(ev["deviceId"], ev["ts"], vehicle["riskScore"], fc["risk"]["risk_pred"], ev["temp"],
-                                    fc["temp"].get("etaCritical_s"), ev["fuel"], (fc["fuel"] or {}).get("minutes_left"))
-        await self.hub.broadcast({"type": "vehicle", "data": vehicle})
+        if fc:
+            self.store.buffer_forecast(ev["deviceId"], ev["ts"], vehicle["riskScore"], fc["risk"]["risk_pred"], ev["temp"],
+                                       fc["temp"].get("etaCritical_s"), ev["fuel"], (fc["fuel"] or {}).get("minutes_left"))
+        if len(self.engine.vehicles) <= LEAN_THRESHOLD:
+            await self.hub.broadcast({"type": "vehicle", "data": vehicle})
+        else:
+            self.pending[ev["deviceId"]] = lean(vehicle)
+        await self.emit_incidents(incidents)
+        return vehicle
+
+    async def emit_incidents(self, incidents: List[dict]) -> None:
         for inc in incidents:
             inc["id"] = self.store.add_incident(inc)
             await self.hub.broadcast({"type": "incident", "data": inc})
-        return vehicle
+            self.alerts.submit(inc, self.drivers.name(inc["deviceId"]))
+
+    async def flush_pending(self) -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            if self.pending:
+                batch, self.pending = list(self.pending.values()), {}
+                await self.hub.broadcast({"type": "vehicles", "data": batch})
+
+    # -- views -------------------------------------------------------------------------------
+    def vehicle_list(self, limit: int = 0, lean_only: bool = False) -> List[dict]:
+        vs_all = [v for v in self.engine.vehicles.values() if v.last]
+        if lean_only:
+            return [lean(self.engine.snapshot(v, forecast=False)) for v in vs_all]
+        if limit <= 0:
+            limit = len(vs_all) if len(vs_all) <= LEAN_THRESHOLD else 60
+        top = heapq.nlargest(limit, vs_all, key=lambda v: v.score)
+        return [self.engine.snapshot(v) for v in top]
 
     def summary(self) -> dict:
         now = time.time()
-        vehicles = [self.engine.snapshot(v) for v in self.engine.vehicles.values() if v.last]
-        active = [v for v in vehicles if now - v["ts"] <= self.s.active_within_s and v["ignition"]]
-        window = self.s.risk.window_s
-        critical_ids = {i["deviceId"] for i in self.store.incidents(limit=1000, severity="critical", since=now - window)}
-        avg = round(sum(v["riskScore"] for v in vehicles) / len(vehicles), 1) if vehicles else 0.0
+        vs_all = [v for v in self.engine.vehicles.values() if v.last]
+        active = sum(1 for v in vs_all if now - v.last["ts"] <= self.s.active_within_s and v.last["ignition"])
+        n = len(vs_all)
+        dist = {"low": 0, "medium": 0, "high": 0, "critical": 0}
+        for v in vs_all:
+            dist[risk_level(v.score)] += 1
         return {
-            "totalVehicles": len(vehicles), "activeVehicles": len(active),
-            "criticalVehicles": len(critical_ids), "avgRisk": avg,
-            "incidentsLastHour": self.store.count_by_type(now - 3600),
-            "riskDistribution": {lvl: sum(1 for v in vehicles if v["riskLevel"] == lvl)
-                                 for lvl in ("low", "medium", "high", "critical")},
+            "totalVehicles": n, "activeVehicles": active,
+            "criticalVehicles": self.store.critical_devices(now - self.s.risk.window_s),
+            "avgRisk": round(sum(v.score for v in vs_all) / n, 1) if n else 0.0,
+            "incidentsLastHour": self.store.count_by_type(now - 3600), "riskDistribution": dist,
             "source": self.s.source, "received": self.stats["received"], "rejected": self.stats["rejected"],
-            "now": now,
+            "now": now, "largeFleet": n > LEAN_THRESHOLD,
             "limits": {"speed": self.s.risk.speed_limit_kmh, "tempWarn": self.s.risk.temp_warn_c,
                        "tempCritical": self.s.risk.temp_critical_c},
         }
+
+    def ranked_cards(self) -> List[dict]:
+        t, cards = self._lb_cache
+        if time.time() - t > 2.0:
+            cards = rank_cards(self.engine.vehicles, self.drivers)
+            self._lb_cache = (time.time(), cards)
+        return cards
+
+    # -- geofences drawn at runtime ----------------------------------------------------------------
+    def zones_payload(self) -> List[dict]:
+        return [z.raw for z in self.zones]
+
+    async def add_zone(self, spec: dict) -> dict:
+        if sum(1 for z in self.zones if z.raw.get("custom")) >= MAX_CUSTOM_ZONES:
+            raise ValueError("limit of %d custom zones reached" % MAX_CUSTOM_ZONES)
+        self.zones = self.zones + [Zone(spec)]
+        self.store.add_zone(spec)
+        self.engine.set_zones(self.zones)
+        triggered = self.engine.refresh_geofences(time.time())       # take effect on vehicles right now
+        await self.emit_incidents(triggered)
+        await self.hub.broadcast({"type": "zones", "data": self.zones_payload()})
+        return {"zone": spec, "triggered": sum(1 for i in triggered if i["severity"] != "info")}
+
+    async def remove_zone(self, zone_id: str) -> None:
+        z = next((z for z in self.zones if z.id == zone_id), None)
+        if z is None:
+            raise KeyError(zone_id)
+        if not z.raw.get("custom"):
+            raise PermissionError("built-in zones cannot be deleted")
+        self.zones = [x for x in self.zones if x.id != zone_id]
+        self.store.delete_zone(zone_id)
+        self.engine.set_zones(self.zones)
+        await self.hub.broadcast({"type": "zones", "data": self.zones_payload()})
+
+    # -- scale test (runs in a separate process so the live dashboard is not disturbed) ---------------
+    def scale_status(self) -> dict:
+        sc = self.scale
+        results, running = [], False
+        if sc["out"] and os.path.exists(sc["out"]):
+            with open(sc["out"]) as fh:
+                results = [json.loads(l) for l in fh if l.strip()]
+        proc = sc["proc"]
+        if proc is not None:
+            running = proc.poll() is None
+            if not running and proc.returncode not in (0, None) and not sc["error"]:
+                sc["error"] = "load test exited with code %s" % proc.returncode
+        return {"running": running, "plan": sc["plan"], "started": sc["started"], "error": sc["error"],
+                "results": results, "cpus": os.cpu_count()}
+
+    def scale_start(self, sizes: List[int], seconds: int, workers: int) -> dict:
+        if self.scale_status()["running"]:
+            raise RuntimeError("a scale test is already running")
+        cpus = os.cpu_count() or 1
+        if not (1 <= len(sizes) <= 6) or any(not (10 <= n <= 20000) for n in sizes):
+            raise ValueError("sizes: 1 to 6 values, each between 10 and 20000")
+        if not (5 <= seconds <= 60):
+            raise ValueError("seconds must be between 5 and 60")
+        workers = max(1, min(workers, cpus, 8))
+        fd, out = tempfile.mkstemp(prefix="scale-", suffix=".jsonl")
+        os.close(fd)
+        cmd = [sys.executable, str(LOADTEST), "--sizes", ",".join(str(n) for n in sizes), "--seconds", str(seconds),
+               "--workers", str(workers), "--out", out]
+        self.scale = {"proc": subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), "out": out,
+                      "plan": {"sizes": sizes, "seconds": seconds, "workers": workers}, "started": time.time(), "error": None}
+        return self.scale_status()
 
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
@@ -109,15 +223,18 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        tasks = []
+        tasks = [asyncio.create_task(core.alerts.run()), asyncio.create_task(core.flush_pending())]
         if settings.source == "sim":
             fleet = build_fleet(settings.sim_vehicles, settings.sim_seed, core.roads)
 
             async def sim_loop():
                 while True:
-                    for raw in tick(fleet, settings.sim_interval_s, settings.sim_scale):
+                    t0 = time.perf_counter()
+                    for i, raw in enumerate(tick(fleet, settings.sim_interval_s, settings.sim_scale)):
                         await core.handle(raw)
-                    await asyncio.sleep(settings.sim_interval_s)
+                        if i % 500 == 499:
+                            await asyncio.sleep(0)                  # keep the API responsive with big fleets
+                    await asyncio.sleep(max(0.0, settings.sim_interval_s - (time.perf_counter() - t0)))
             tasks.append(asyncio.create_task(sim_loop()))
         elif settings.source == "kafka":
             from .kafka_input import run_consumer
@@ -125,6 +242,9 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         yield
         for t in tasks:
             t.cancel()
+        proc = core.scale["proc"]
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
 
     app = FastAPI(title="Fleet Guardian AI", lifespan=lifespan)
     app.state.core = core
@@ -147,16 +267,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/health")
     def health():
         extra = {"kafka": core.kafka_status} if settings.source == "kafka" else {}
-        return {"status": "ok", "source": settings.source, **core.stats, "lastError": core.last_error, **extra}
+        return {"status": "ok", "source": settings.source, **core.stats, "lastError": core.last_error,
+                "alerts": {"mode": core.alerts.mode, "published": core.alerts.published}, **extra}
 
     @app.get("/api/summary")
     def summary():
         return core.summary()
 
     @app.get("/api/vehicles")
-    def vehicles():
-        return sorted((core.engine.snapshot(v) for v in core.engine.vehicles.values() if v.last),
-                      key=lambda v: -v["riskScore"])
+    def vehicles(limit: int = 0, lean_only: bool = False):
+        return core.vehicle_list(limit, lean_only)
 
     @app.get("/api/vehicles/{device}")
     def vehicle(device: str):
@@ -171,14 +291,70 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
                   device: Optional[str] = None):
         return core.store.incidents(limit=min(limit, 500), severity=severity, type_=type, device=device)
 
+    # -- geofences ---------------------------------------------------------------------------------
     @app.get("/api/zones")
     def zones():
-        return [z.raw for z in core.zones]
+        return core.zones_payload()
+
+    @app.post("/api/zones")
+    async def create_zone(request: Request):
+        """Draw a geofence: {name, kind: restricted|allowed, shape: circle|polygon, center+radius_m | points}."""
+        try:
+            return await core.add_zone(parse_zone(await request.json()))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+
+    @app.delete("/api/zones/{zone_id}")
+    async def delete_zone(zone_id: str):
+        try:
+            await core.remove_zone(zone_id)
+        except KeyError:
+            raise HTTPException(404, "unknown zone")
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc))
+        return {"deleted": zone_id}
 
     @app.get("/api/stations")
     def stations():
         return core.stations
 
+    # -- driver scorecards ---------------------------------------------------------------------------
+    @app.get("/api/drivers")
+    def drivers(limit: int = 10):
+        return leaderboard(core.ranked_cards(), max(1, min(limit, 50)))
+
+    @app.get("/api/drivers/{device}")
+    def driver(device: str):
+        vs = core.engine.vehicles.get(device)
+        if not vs or not vs.last:
+            raise HTTPException(404, "unknown vehicle")
+        card = scorecard(vs, core.drivers.name(device))
+        cards = core.ranked_cards()
+        mine = next((c for c in cards if c["deviceId"] == device), None)
+        card["rank"], card["of"] = (mine["rank"] if mine else None), len(cards)
+        return card
+
+    # -- critical-alert topic ------------------------------------------------------------------------
+    @app.get("/api/alerts/status")
+    def alerts_status():
+        return core.alerts.status()
+
+    @app.post("/api/alerts/webhook", dependencies=[Depends(check_token)])
+    async def alerts_webhook(request: Request):
+        """Target for a Condense HTTP Output connector reading the alerts topic."""
+        n = core.alerts.receive_webhook(await request.json())
+        return {"received": n}
+
+    @app.post("/api/alerts/test")
+    async def alerts_test():
+        """Publish one synthetic critical alert so the topic and connector wiring can be verified."""
+        inc = {"deviceId": "TEST-1", "ts": time.time(), "type": "overspeed", "severity": "critical",
+               "title": "Test alert", "detail": {"speed": 99, "limit": 40, "road": "Test Road"}, "lat": 12.97, "lon": 77.59,
+               "score_after": 50}
+        rec = core.alerts.submit(inc, "Test Driver")
+        return {"submitted": rec is not None, "mode": core.alerts.mode, "alertId": rec["alertId"] if rec else None}
+
+    # -- time machine and forecasts -------------------------------------------------------------------
     @app.get("/api/timeline")
     def timeline():
         t = core.store.timeline() or {"start": None, "end": None}
@@ -210,12 +386,30 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return {"horizon_s": settings.forecast.horizon_s, **accuracy(paired),
                 "overheat": temp_eta_accuracy(rows, settings.risk.temp_critical_c)}
 
+    # -- scale test ------------------------------------------------------------------------------------
+    @app.get("/api/scale/status")
+    def scale_status():
+        return core.scale_status()
+
+    @app.post("/api/scale/run")
+    async def scale_run(request: Request):
+        body = await request.json()
+        try:
+            return core.scale_start([int(x) for x in body.get("sizes", [100, 1000, 5000, 10000])],
+                                    int(body.get("seconds", 20)), int(body.get("workers", 1)))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc))
+
     @app.websocket("/ws")
     async def ws(sock: WebSocket):
         await sock.accept()
         core.hub.clients.append(sock)
         try:
-            await sock.send_text(json.dumps({"type": "snapshot", "data": vehicles()}))
+            await sock.send_text(json.dumps({"type": "snapshot", "data": core.vehicle_list(
+                lean_only=len(core.engine.vehicles) > LEAN_THRESHOLD)}))
+            await sock.send_text(json.dumps({"type": "zones", "data": core.zones_payload()}))
             while True:
                 await sock.receive_text()
         except WebSocketDisconnect:

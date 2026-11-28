@@ -16,6 +16,10 @@ harsh-braking detection, and an **explainable 0-100 risk score per vehicle**.
 | Condense **HTTP output -> `/api/ingest`** | Endpoint implemented and tested; **connector not deployed yet** |
 | Condense **Kafka consumer** (`SOURCE=kafka`) | Implemented, **not tested against a live cluster** (no credentials yet) |
 | Condense Simulator / Geofence / Alerts / Split deployment | **Not done** - needs console access (see below) |
+| Driver scorecards, leaderboard and coaching tips (incl. hard braking at junctions) | Done, unit-tested |
+| Draw your own geofence on the map; takes effect immediately | Done, unit-tested, verified in a browser |
+| Scale test: 100 to 10,000 vehicles, flat throughput, partitioned scale-out | Done, measured (see "Scale") |
+| Critical incidents published to their own Kafka topic + webhook for a Condense output connector | Done, tested with a fake producer; **not yet run against real Condense** |
 | Simulator drives on real OpenStreetMap roads; engine checks speed against each road's own limit | Done, unit-tested |
 | Forecasting: time-to-overheat, fuel range and refuel planning, 10-min risk forecast | Done, unit-tested and backtested (see below) |
 | Time machine: replay history and compare forecast vs what happened | Done, verified in a browser |
@@ -82,6 +86,62 @@ Docker: `docker build -t fleet-guardian . && docker run -p 8000:8000 -v fg-data:
    output schemas are not documented, so the app does its own geofencing and alerting instead.
    Each deployed component counts toward your services-per-environment allowance.
 
+## Scale
+
+`backend/scripts/loadtest.py` (also the dashboard's **Pipeline** tab) runs the full pipeline (validate, road match, geofence, detectors,
+risk, forecast state, batched store writes) for simulated fleets, each vehicle reporting once per second. Measured on a 15-core Mac:
+
+| Vehicles | Events/s (1 worker) | us/event | p99 us | x real time |
+|---|---|---|---|---|
+| 100 | 31,073 | 32 | 88 | 311 |
+| 1,000 | 32,501 | 31 | 83 | 32.5 |
+| 5,000 | 32,524 | 31 | 79 | 6.5 |
+| 10,000 | 32,394 | 31 | 78 | 3.2 |
+
+Throughput is **flat within 4% from 100 to 10,000 vehicles** because cost per event does not depend on fleet size. Partitioning vehicles
+across worker processes (like Kafka partitions keyed by device) scales it out: 10,000 vehicles on 2 / 4 / 8 workers handled
+61k / 114k / 208k events/s.
+
+What this does and does not show: it is the processing pipeline only. It excludes Kafka transport, HTTP/WebSocket delivery and the
+browser, and the simulator's own cost. A first version was **not** flat (18k events/s at 100 vehicles, 2k at 2,000) because the forecaster
+averaged over every vehicle on every event; it now keeps fleet statistics incrementally, which is what fixed it. The live app also
+sustains 5,000 vehicles end to end (`SIM_VEHICLES=5000 ./run.sh`, about 5,000 events/s, API calls under 30 ms, about 200 MB); above 150
+vehicles the dashboard switches to dots, batched 1 Hz updates and top-50 lists, and the time machine is turned off.
+
+## Driver scorecards
+
+Each vehicle is treated as one driver (the telemetry has no driver id; names are synthetic unless `DRIVERS_FILE` maps real ones).
+Score = 100 minus capped penalties for speeding episodes, time over the limit, hard braking, zone violations and engine overheating,
+measured per 100 km. Penalties phase in over the first 3 km so short runs do not produce misleading grades. Tips are rule-based
+from the driver's own pattern, for example hard braking within 45 m of a junction (using the road network), the road where most
+speeding happens, or a repeated restricted zone. API: `GET /api/drivers`, `GET /api/drivers/{id}`.
+
+## Draw your own geofence
+
+On the Live tab, pick Circle or Polygon, choose Restricted (entering is a violation) or Allowed (leaving is a violation), name it
+and click on the map. The zone applies immediately, including to vehicles already inside, and is shared with every open dashboard.
+API: `POST /api/zones`, `DELETE /api/zones/{id}`. Built-in zones cannot be deleted. Zones are stored in the app database
+(in-memory in simulator mode, so they reset on restart); the endpoints have no authentication, so put them behind your own auth
+before exposing the app.
+
+## Critical alerts topic and output connector
+
+```
+Fleet Guardian --(Kafka producer)--> Condense topic ALERTS_TOPIC --(Condense HTTP Output connector)--> POST /api/alerts/webhook
+```
+
+1. In Condense, create the topic (topics must exist before use), e.g. `fleet_alerts_critical`.
+2. Set `ALERTS_TOPIC` plus the same `KAFKA_*` credentials used for reading telemetry. Alerts are JSON (`schema: fleet.alert.v1`)
+   keyed by device id, with `deviceId, driver, timestamp, type, severity, message, road, speed, speedLimit, lat, lon, riskScore`.
+3. Deploy an **HTTP Output** connector: Input Kafka Topic = your alerts topic, Method POST, Content-Type JSON, Endpoint URL =
+   `https://<your-app>/api/alerts/webhook`, and an `Authorization: Bearer <INGEST_TOKEN>` header if you set a token; use Retry.
+   (A Kafka Output connector to another cluster works the same way.) The webhook shows what the connector delivered on the Pipeline tab.
+4. Check the wiring: `curl -X POST localhost:8000/api/alerts/test`, then `backend/scripts/check_alerts_topic.py` and the Pipeline tab.
+
+Without `ALERTS_TOPIC` the app runs in **local loopback**: alerts are shown as delivered inside the app and nothing is sent to Kafka
+(the Pipeline tab says so). The producer is covered by tests against a fake Kafka producer, including retry; it has **not** yet been run
+against a real Condense cluster, and the connector is not deployed.
+
 ## Roads and speed limits
 
 The simulator drives vehicles along **real OpenStreetMap roads** (about 6,800 trunk, primary, secondary and tertiary road segments within
@@ -110,8 +170,8 @@ All forecasters are **streaming and incremental**: state updates on every event,
 | Fuel and refuel | Burn per minute and per km over a rolling 3 min window gives minutes left and range; nearest station from `STATIONS_FILE` (defaults to 5 Bengaluru stations) |
 | Risk in 10 min | Known decay (incidents leaving the 30 min window) plus expected new incidents from exponentially decayed per-signal rates, **shrunk toward the fleet average** (partial pooling, `POOL_STRENGTH`), capped by the same per-signal caps as the live score |
 
-The dashboard has a **Live** tab (map, vehicles, time machine, incidents) and a **Forecast** tab (urgency-sorted fleet forecast, per-vehicle detail,
-actual-vs-forecast chart, accuracy). Forecast snapshots are logged every 10 s, so the time machine can replay the fleet at any past moment and show
+The dashboard has four tabs: **Live** (map, vehicles, geofence drawing, time machine, incidents), **Forecast** (urgency-sorted fleet forecast, per-vehicle detail,
+actual-vs-forecast chart, accuracy), **Drivers** (leaderboard and scorecards) and **Pipeline** (alerts topic and scale test). Forecast snapshots are logged every 10 s, so the time machine can replay the fleet at any past moment and show
 what we predicted then against what actually happened. `GET /api/accuracy` scores the forecasts live.
 
 **Backtest** (`./run.sh` venv, then `backend/.venv/bin/python backend/scripts/backtest.py --minutes 90`): simulator in fast-forward through
@@ -160,13 +220,14 @@ Set `ZONES_FILE` to a JSON list. `kind` is `restricted` (entering is a violation
 
 `POST /api/ingest`, `GET /api/health`, `/api/summary`, `/api/vehicles`, `/api/vehicles/{id}`,
 `/api/incidents?severity=&type=&device=&limit=`, `/api/zones`, `/api/stations`, `/api/timeline`, `/api/replay?ts=`,
-`/api/vehicles/{id}/history`, `/api/accuracy`, `WS /ws`.
+`/api/vehicles/{id}/history`, `/api/accuracy`, `/api/drivers`, `/api/drivers/{id}`, `POST/DELETE /api/zones`,
+`/api/alerts/status`, `POST /api/alerts/webhook`, `POST /api/alerts/test`, `/api/scale/status`, `POST /api/scale/run`, `WS /ws`.
 
 ## Layout
 
 ```
-backend/app/   config.py geofence.py engine.py forecast.py store.py simulator.py kafka_input.py main.py
-backend/tests/ test_engine.py test_api.py test_kafka_input.py test_forecast.py
-backend/scripts/ check_kafka.py backtest.py
+backend/app/   config.py geofence.py engine.py forecast.py roads.py drivers.py alerts.py scale.py store.py simulator.py kafka_input.py main.py
+backend/tests/ test_engine.py test_api.py test_kafka_input.py test_forecast.py test_roads.py test_features.py
+backend/scripts/ check_kafka.py check_alerts_topic.py backtest.py loadtest.py build_roads.py
 frontend/index.html
 ```

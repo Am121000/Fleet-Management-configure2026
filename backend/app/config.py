@@ -53,6 +53,9 @@ class ForecastConfig:
     fuel_window_s: float = 180
     fuel_low_pct: float = field(default_factory=lambda: _f("FUEL_LOW_PCT", 25))
     log_every_s: float = 10             # forecast snapshots kept for replay and backtesting
+    forecast_refresh_s: float = 0.0     # recompute a vehicle's forecast at most this often (0 = every event)
+    temp_sample_s: float = 2.0          # temperature/fuel samples kept for trend fits (memory and CPU at scale)
+    fuel_sample_s: float = 5.0
 
 
 @dataclass
@@ -79,7 +82,11 @@ class Settings:
         "offset_reset": os.getenv("KAFKA_OFFSET_RESET", "latest"),
     })
     risk: RiskConfig = field(default_factory=RiskConfig)
-    forecast: ForecastConfig = field(default_factory=ForecastConfig)
+    forecast: ForecastConfig = field(default_factory=lambda: ForecastConfig(forecast_refresh_s=_f("FORECAST_REFRESH_S", 2.0)))
+    telemetry_store_every_s: float = field(default_factory=lambda: _f("TELEMETRY_STORE_EVERY_S", 1.0))
+    alerts_topic: str = field(default_factory=lambda: os.getenv("ALERTS_TOPIC", ""))
+    alerts_min_severity: str = field(default_factory=lambda: os.getenv("ALERTS_MIN_SEVERITY", "critical"))
+    drivers_file: str = field(default_factory=lambda: os.getenv("DRIVERS_FILE", ""))
     stations_file: str = field(default_factory=lambda: os.getenv("STATIONS_FILE", ""))
     roads_file: str = field(default_factory=lambda: os.getenv("ROADS_FILE", ""))   # "" = bundled OSM roads, "none" = off
     sim_scale: float = field(default_factory=lambda: _f("SIM_TIME_SCALE", 3.0))   # simulated vehicles move this much faster than real time
