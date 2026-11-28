@@ -13,11 +13,20 @@ PORT="${PORT:-8000}"
 MODE="${1:-sim}"
 
 if [ ! -x "$BACKEND/.venv/bin/python" ]; then
-  echo "Creating virtualenv and installing dependencies..."
+  echo "Creating virtualenv..."
   python3 -m venv "$BACKEND/.venv"
-  "$BACKEND/.venv/bin/pip" install -q -r "$ROOT/requirements-dev.txt"
 fi
 PY="$BACKEND/.venv/bin/python"
+
+# Install/refresh dependencies whenever the requirements files change (or the last install failed).
+STAMP="$BACKEND/.venv/.requirements.sha"
+WANT="$(cat "$ROOT/requirements.txt" "$ROOT/requirements-dev.txt" | shasum | cut -d' ' -f1)"
+if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$WANT" ]; then
+  echo "Installing dependencies..."
+  "$PY" -m pip install --upgrade pip -q
+  "$PY" -m pip install -r "$ROOT/requirements-dev.txt"
+  echo "$WANT" > "$STAMP"
+fi
 
 load_env() {
   if [ -f "$ROOT/.env" ]; then
