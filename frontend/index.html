@@ -1,9 +1,11 @@
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fleet Guardian AI</title>
+<title>Fleet Guardian</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
 <script src="https://cdn.tailwindcss.com"></script>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -11,22 +13,61 @@
 <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
 <script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
 <style>
-  body { background:#0b1120; color:#e2e8f0; font-family: Inter, system-ui, sans-serif; }
-  .leaflet-container { background:#0b1120; border-radius:12px; }
-  .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(0.85) contrast(0.9) saturate(0.6); }
-  .card { background:#111a2e; border:1px solid #1e2a44; border-radius:12px; }
-  ::-webkit-scrollbar { width:8px } ::-webkit-scrollbar-thumb { background:#25324f; border-radius:8px }
+  :root { --bg:#fafaf9; --ink:#1c1917; --muted:#78716c; --line:#e7e5e4; --safe:#16a34a; --watch:#d97706; --risk:#ea580c; --crit:#dc2626; }
+  body { background:var(--bg); color:var(--ink); font-family:Inter,system-ui,sans-serif; -webkit-font-smoothing:antialiased; }
+  .panel { background:#fff; border:1px solid var(--line); border-radius:16px; }
+  .muted { color:var(--muted); }
+  .leaflet-container { background:#f1f0ee; border-radius:16px; font-family:Inter,system-ui,sans-serif; }
+  .leaflet-tile-pane { filter:grayscale(.75) brightness(1.04) contrast(.92); }
+  .leaflet-control-zoom a { border-color:var(--line)!important; color:var(--ink)!important; }
+  .veh-wrap { background:none; border:none; }
+  .veh { position:relative; width:24px; height:38px; transition:transform .9s linear; filter:drop-shadow(0 1px 2px rgba(0,0,0,.35)); }
+  .veh svg { position:relative; z-index:2; }
+  .veh .halo { position:absolute; inset:-9px -7px; border-radius:50%; border:2px solid transparent; z-index:1; }
+  .veh.sel .halo { border-color:var(--ink); background:rgba(28,25,23,.06); }
+  .veh.crit .halo { border-color:var(--crit); animation:pulse 1.4s ease-out infinite; }
+  @keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(220,38,38,.45)} 100%{box-shadow:0 0 0 16px rgba(220,38,38,0)} }
+  ::-webkit-scrollbar { width:6px } ::-webkit-scrollbar-thumb { background:#d6d3d1; border-radius:6px }
 </style>
 </head>
 <body>
 <div id="root"></div>
 <script type="text/babel">
 const { useState, useEffect, useRef, useMemo } = React;
-const LEVEL_COLOR = { low:"#22c55e", medium:"#eab308", high:"#f97316", critical:"#ef4444" };
-const SEV_STYLE = { critical:"bg-red-500/15 text-red-300 border-red-500/40", warning:"bg-amber-500/15 text-amber-300 border-amber-500/40", info:"bg-sky-500/10 text-sky-300 border-sky-500/30" };
-const TYPE_LABEL = { overspeed:"Speeding", geofence:"Geofence", engine_temp:"Engine", harsh_braking:"Braking", geofence_info:"Zone" };
-const FILTERS = [["all","All"],["geofence","Geofence"],["overspeed","Speeding"],["engine_temp","Engine"],["harsh_braking","Braking"]];
-const fmtTime = ts => new Date(ts*1000).toLocaleTimeString();
+
+const LEVELS = {
+  low:      { label: "Safe",     color: "#16a34a", soft: "#dcfce7" },
+  medium:   { label: "Watch",    color: "#d97706", soft: "#fef3c7" },
+  high:     { label: "At risk",  color: "#ea580c", soft: "#ffedd5" },
+  critical: { label: "Critical", color: "#dc2626", soft: "#fee2e2" },
+};
+const SIGNALS = { overspeed: "Speeding", geofence: "Zone violations", engine_temp: "Engine heat", harsh_braking: "Hard braking", repeat_incidents: "Repeat incidents" };
+const FILTERS = [["all", "All"], ["geofence", "Zones"], ["overspeed", "Speeding"], ["engine_temp", "Engine"], ["harsh_braking", "Braking"]];
+
+const ago = (ts, now) => { const s = Math.max(0, Math.round(now / 1000 - ts)); return s < 5 ? "just now" : s < 60 ? s + "s ago" : s < 3600 ? Math.floor(s / 60) + " min ago" : Math.floor(s / 3600) + " h ago"; };
+
+function say(i) {
+  const d = i.detail || {};
+  switch (i.type) {
+    case "overspeed": return d.escalation || i.severity === "critical"
+      ? `Dangerously fast: ${Math.round(d.speed)} km/h (limit ${Math.round(d.limit)})`
+      : `Over the limit: ${Math.round(d.speed)} km/h (limit ${Math.round(d.limit)})`;
+    case "engine_temp": return i.severity === "critical" ? `Engine overheating at ${Math.round(d.temp)} °C` : `Engine running hot at ${Math.round(d.temp)} °C`;
+    case "harsh_braking": return `Hard braking: ${Math.round(d.from)} to ${Math.round(d.to)} km/h`;
+    case "geofence": return d.kind === "restricted" ? `Entered restricted area: ${d.zone}` : `Left the operating area`;
+    case "geofence_info": return `${d.event === "enter" ? "Entered" : "Left"} ${d.zone}`;
+    default: return i.title;
+  }
+}
+function status(v) {
+  if (v.violations && v.violations.length) return { text: "In " + v.violations[0], tone: "crit" };
+  if (v.tempLevel === 2) return { text: "Engine overheating", tone: "crit" };
+  if (v.overspeeding) return { text: "Speeding right now", tone: "warn" };
+  if (v.tempLevel === 1) return { text: "Engine running hot", tone: "warn" };
+  if (v.speed < 1) return { text: "Stopped", tone: "ok" };
+  return { text: "Driving normally", tone: "ok" };
+}
+const TONE = { ok: "#16a34a", warn: "#d97706", crit: "#dc2626" };
 
 function useFleet() {
   const [vehicles, setVehicles] = useState({});
@@ -35,81 +76,137 @@ function useFleet() {
   const [live, setLive] = useState(false);
   useEffect(() => {
     let ws, stop = false, timer;
-    const loadStatic = async () => {
-      const [i, s] = await Promise.all([fetch("/api/incidents?limit=150").then(r=>r.json()), fetch("/api/summary").then(r=>r.json())]);
-      setIncidents(i.filter(x=>x.severity!=="info" || true)); setSummary(s);
+    const load = async () => {
+      const [i, s] = await Promise.all([fetch("/api/incidents?limit=150").then(r => r.json()), fetch("/api/summary").then(r => r.json())]);
+      setIncidents(i); setSummary(s);
     };
     const connect = () => {
-      ws = new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws");
-      ws.onopen = () => { setLive(true); loadStatic(); };
-      ws.onclose = () => { setLive(false); if(!stop) timer = setTimeout(connect, 2000); };
+      ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+      ws.onopen = () => { setLive(true); load(); };
+      ws.onclose = () => { setLive(false); if (!stop) timer = setTimeout(connect, 2000); };
       ws.onmessage = m => {
         const msg = JSON.parse(m.data);
-        if (msg.type==="snapshot") setVehicles(Object.fromEntries(msg.data.map(v=>[v.deviceId,v])));
-        else if (msg.type==="vehicle") setVehicles(p=>({...p,[msg.data.deviceId]:msg.data}));
-        else if (msg.type==="incident") setIncidents(p=>[msg.data,...p].slice(0,300));
+        if (msg.type === "snapshot") setVehicles(Object.fromEntries(msg.data.map(v => [v.deviceId, v])));
+        else if (msg.type === "vehicle") setVehicles(p => ({ ...p, [msg.data.deviceId]: msg.data }));
+        else if (msg.type === "incident") setIncidents(p => [msg.data, ...p].slice(0, 300));
       };
     };
     connect();
-    const poll = setInterval(()=>fetch("/api/summary").then(r=>r.json()).then(setSummary).catch(()=>{}), 3000);
-    return () => { stop=true; clearTimeout(timer); clearInterval(poll); ws && ws.close(); };
+    const poll = setInterval(() => fetch("/api/summary").then(r => r.json()).then(setSummary).catch(() => {}), 3000);
+    return () => { stop = true; clearTimeout(timer); clearInterval(poll); ws && ws.close(); };
   }, []);
   return { vehicles, incidents, summary, live };
 }
 
-function Kpi({ label, value, sub, color }) {
-  return (<div className="card p-4"><div className="text-xs uppercase tracking-wider text-slate-400">{label}</div>
-    <div className="text-3xl font-semibold mt-1" style={{color}}>{value}</div>{sub && <div className="text-xs text-slate-500 mt-1">{sub}</div>}</div>);
-}
+const carSvg = (color) => `<svg viewBox="0 0 24 38" width="24" height="38"><rect class="body" x="3" y="2" width="18" height="34" rx="7" fill="${color}" stroke="#fff" stroke-width="1.6"/><rect x="6" y="9" width="12" height="8" rx="2.5" fill="rgba(255,255,255,.88)"/><rect x="7" y="25" width="10" height="6" rx="2" fill="rgba(255,255,255,.6)"/><circle cx="7" cy="4.5" r="1.4" fill="#fff"/><circle cx="17" cy="4.5" r="1.4" fill="#fff"/></svg>`;
+const bearing = (a, b) => { const r = Math.PI / 180, dl = (b[1] - a[1]) * r * Math.cos(a[0] * r), dp = (b[0] - a[0]) * r; return (Math.atan2(dl, dp) / r + 360) % 360; };
 
 function FleetMap({ vehicles, zones, selected, onSelect, trail }) {
-  const ref = useRef(null), map = useRef(null), markers = useRef({}), trailLine = useRef(null);
+  const ref = useRef(null), map = useRef(null), markers = useRef({}), last = useRef({}), heading = useRef({}), trailLine = useRef(null), fitted = useRef(false);
   useEffect(() => {
-    map.current = L.map(ref.current, { zoomControl:true }).setView([12.9716,77.5946], 12);
-    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom:19, attribution:"&copy; OpenStreetMap contributors" }).addTo(map.current);
+    map.current = L.map(ref.current, { zoomControl: true }).setView([12.9716, 77.5946], 12);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map.current);
     setTimeout(() => map.current && map.current.invalidateSize(), 300);
     return () => map.current.remove();
   }, []);
   useEffect(() => {
     zones.forEach(z => {
-      const style = z.kind==="restricted" ? { color:"#ef4444", fillColor:"#ef4444", fillOpacity:0.15, weight:1.5 } : { color:"#38bdf8", fillOpacity:0, weight:1.5, dashArray:"6 6", interactive:false };
-      const shape = z.shape==="circle" ? L.circle(z.center, { radius:z.radius_m, ...style }) : L.polygon(z.points, style);
-      if (z.kind==="restricted") shape.bindTooltip(z.name+" (restricted)");
+      const st = z.kind === "restricted" ? { color: "#dc2626", fillColor: "#dc2626", fillOpacity: .12, weight: 1.2 } : { color: "#a8a29e", fillOpacity: 0, weight: 1.2, dashArray: "5 6", interactive: false };
+      const shape = z.shape === "circle" ? L.circle(z.center, { radius: z.radius_m, ...st }) : L.polygon(z.points, st);
+      if (z.kind === "restricted") shape.bindTooltip(z.name);
       shape.addTo(map.current).bringToBack();
     });
   }, [zones]);
   useEffect(() => {
     Object.values(vehicles).forEach(v => {
-      if (v.lat==null) return;
-      const color = LEVEL_COLOR[v.riskLevel], sel = v.deviceId===selected;
+      if (v.lat == null) return;
+      const pos = [v.lat, v.lon], lv = LEVELS[v.riskLevel];
       let m = markers.current[v.deviceId];
-      if (!m) { m = L.circleMarker([v.lat,v.lon], { radius:7 }).addTo(map.current); m.on("click", ()=>onSelect(v.deviceId)); markers.current[v.deviceId]=m; }
-      m.setLatLng([v.lat,v.lon]); m.setStyle({ color: sel?"#fff":color, fillColor:color, fillOpacity:0.9, weight: sel?3:1.5, radius: sel?10:7 });
-      m.bindTooltip(v.deviceId+" · risk "+v.riskScore+" · "+Math.round(v.speed)+" km/h");
+      if (!m) {
+        m = L.marker(pos, { icon: L.divIcon({ className: "veh-wrap", html: `<div class="veh"><div class="halo"></div>${carSvg(lv.color)}</div>`, iconSize: [24, 38], iconAnchor: [12, 19] }) }).addTo(map.current);
+        m.on("click", () => onSelect(v.deviceId));
+        m.bindTooltip("", { direction: "top", offset: [0, -16] });
+        markers.current[v.deviceId] = m;
+      }
+      const prev = last.current[v.deviceId];
+      if (prev && (Math.abs(prev[0] - pos[0]) + Math.abs(prev[1] - pos[1])) > 0.00002) heading.current[v.deviceId] = bearing(prev, pos);
+      last.current[v.deviceId] = pos;
+      m.setLatLng(pos);
+      m.setTooltipContent(`<b>${v.deviceId}</b> · ${Math.round(v.speed)} km/h · ${lv.label}`);
+      const el = m.getElement() && m.getElement().querySelector(".veh");
+      if (el) {
+        el.style.transform = `rotate(${heading.current[v.deviceId] || 0}deg)`;
+        el.classList.toggle("sel", v.deviceId === selected);
+        el.classList.toggle("crit", v.riskLevel === "critical" || v.riskLevel === "high");
+        el.querySelector(".body").setAttribute("fill", lv.color);
+      }
     });
+    if (!fitted.current && Object.keys(markers.current).length > 3) {
+      fitted.current = true;
+      map.current.invalidateSize();
+      map.current.fitBounds(L.latLngBounds(Object.values(last.current)).pad(0.2), { maxZoom: 14, animate: false });
+    }
   }, [vehicles, selected]);
   useEffect(() => {
     if (trailLine.current) { trailLine.current.remove(); trailLine.current = null; }
-    if (trail && trail.length > 1) trailLine.current = L.polyline(trail.map(p=>[p.lat,p.lon]), { color:"#a78bfa", weight:3, opacity:0.8 }).addTo(map.current);
+    if (trail && trail.length > 1) trailLine.current = L.polyline(trail.map(p => [p.lat, p.lon]), { color: "#1c1917", weight: 2.5, opacity: .55, dashArray: "2 6", lineCap: "round" }).addTo(map.current);
   }, [trail]);
-  return <div ref={ref} className="w-full h-full min-h-[380px]" />;
+  return <div ref={ref} className="w-full h-full" />;
 }
 
-function Detail({ v, detail }) {
-  if (!v) return <div className="text-slate-500 text-sm p-4">Select a vehicle on the map or in the table.</div>;
-  return (<div className="p-4 space-y-3">
-    <div className="flex items-center justify-between"><div className="text-lg font-semibold">{v.deviceId}</div>
-      <span className="px-2 py-1 rounded text-xs font-semibold" style={{background:LEVEL_COLOR[v.riskLevel]+"22",color:LEVEL_COLOR[v.riskLevel]}}>RISK {v.riskScore} · {v.riskLevel.toUpperCase()}</span></div>
-    <div className="grid grid-cols-3 gap-2 text-center">
-      {[["Speed",Math.round(v.speed)+" km/h"],["Engine",v.engineTemperature!=null?Math.round(v.engineTemperature)+" °C":"–"],["Fuel",v.fuelLevel!=null?Math.round(v.fuelLevel)+"%":"–"]].map(([k,val])=>
-        <div key={k} className="rounded-lg bg-slate-800/60 p-2"><div className="text-[10px] uppercase text-slate-400">{k}</div><div className="font-semibold">{val}</div></div>)}
+function Stat({ label, value, hint, color }) {
+  return (<div className="px-5 py-4">
+    <div className="text-[13px] muted">{label}</div>
+    <div className="text-[34px] leading-none font-semibold mt-2 tabular-nums" style={{ color: color || "var(--ink)" }}>{value}</div>
+    <div className="text-xs muted mt-2">{hint}</div></div>);
+}
+
+function Pill({ level, score }) {
+  const l = LEVELS[level];
+  return <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium" style={{ background: l.soft, color: l.color }}>
+    <span className="w-1.5 h-1.5 rounded-full" style={{ background: l.color }}></span>{l.label}{score != null && <span className="opacity-70">· {Math.round(score)}</span>}</span>;
+}
+
+function Meter({ label, value, unit, max, marks, color }) {
+  const pct = Math.min(100, (value / max) * 100);
+  return (<div>
+    <div className="flex justify-between text-[13px]"><span className="muted">{label}</span><span className="font-medium tabular-nums">{value == null ? "–" : Math.round(value)} {unit}</span></div>
+    <div className="relative h-1.5 rounded-full bg-stone-100 mt-2">
+      <div className="h-1.5 rounded-full" style={{ width: pct + "%", background: color }}></div>
+      {marks.map(m => <div key={m} className="absolute -top-1 w-px h-3.5 bg-stone-400" style={{ left: Math.min(100, m / max * 100) + "%" }}></div>)}
+    </div></div>);
+}
+
+function Detail({ v, detail, limits, onBack, now }) {
+  const st = status(v), lim = limits || { speed: 80, tempWarn: 100, tempCritical: 110 };
+  const speedColor = v.speed > lim.speed ? "#dc2626" : "#16a34a";
+  const tempColor = v.engineTemperature >= lim.tempCritical ? "#dc2626" : v.engineTemperature >= lim.tempWarn ? "#d97706" : "#16a34a";
+  const total = v.explanation.reduce((a, p) => a + p.points, 0) || 1;
+  return (<div className="p-5 space-y-5">
+    <button onClick={onBack} className="text-[13px] muted hover:text-stone-900">← All vehicles</button>
+    <div className="flex items-start justify-between">
+      <div><div className="text-xl font-semibold">{v.deviceId}</div>
+        <div className="flex items-center gap-1.5 text-[13px] mt-1" style={{ color: TONE[st.tone] }}><span className="w-1.5 h-1.5 rounded-full" style={{ background: TONE[st.tone] }}></span>{st.text}</div></div>
+      <div className="text-right"><div className="text-3xl font-semibold tabular-nums" style={{ color: LEVELS[v.riskLevel].color }}>{Math.round(v.riskScore)}</div><div className="text-xs muted">risk score / 100</div></div>
     </div>
-    {v.violations.length>0 && <div className="text-xs text-red-300">In violation: {v.violations.join(", ")}</div>}
-    <div><div className="text-xs uppercase tracking-wider text-slate-400 mb-1">Why this score</div>
-      {v.explanation.length===0 ? <div className="text-sm text-slate-500">No contributing signals in the current window.</div> :
-        v.explanation.map(p=><div key={p.signal} className="flex justify-between gap-3 text-sm py-1 border-b border-slate-800"><span className="text-slate-300">{p.detail}</span><span className="font-semibold text-amber-300 whitespace-nowrap">+{p.points}</span></div>)}</div>
-    {detail && detail.incidents.length>0 && <div><div className="text-xs uppercase tracking-wider text-slate-400 mb-1">Recent incidents</div>
-      {detail.incidents.slice(0,5).map(i=><div key={i.id} className="text-xs text-slate-400 py-0.5">{fmtTime(i.ts)} · {i.title}</div>)}</div>}
+    <div className="space-y-4">
+      <Meter label="Speed" value={v.speed} unit="km/h" max={140} marks={[lim.speed]} color={speedColor} />
+      <Meter label="Engine temperature" value={v.engineTemperature} unit="°C" max={130} marks={[lim.tempWarn, lim.tempCritical]} color={tempColor} />
+      <Meter label="Fuel" value={v.fuelLevel} unit="%" max={100} marks={[]} color="#a8a29e" />
+    </div>
+    <div>
+      <div className="text-[13px] font-medium mb-2">Why this score</div>
+      {v.explanation.length === 0 ? <div className="text-sm muted">Nothing is raising this vehicle's risk right now.</div> :
+        <div className="space-y-3">{v.explanation.map(p => (
+          <div key={p.signal}>
+            <div className="flex justify-between text-[13px]"><span className="font-medium">{SIGNALS[p.signal] || p.signal}</span><span className="muted tabular-nums">+{p.points}</span></div>
+            <div className="h-1 rounded-full bg-stone-100 mt-1.5"><div className="h-1 rounded-full" style={{ width: (p.points / total * 100) + "%", background: LEVELS[v.riskLevel].color }}></div></div>
+            <div className="text-xs muted mt-1">{p.detail}</div></div>))}</div>}
+    </div>
+    {detail && detail.incidents.filter(i => i.severity !== "info").length > 0 && <div>
+      <div className="text-[13px] font-medium mb-2">Recent events</div>
+      <div className="space-y-1.5">{detail.incidents.filter(i => i.severity !== "info").slice(0, 5).map(i =>
+        <div key={i.id} className="flex justify-between gap-3 text-[13px]"><span>{say(i)}</span><span className="muted whitespace-nowrap">{ago(i.ts, now)}</span></div>)}</div></div>}
   </div>);
 }
 
@@ -119,49 +216,64 @@ function App() {
   const [selected, setSelected] = useState(null);
   const [detail, setDetail] = useState(null);
   const [filter, setFilter] = useState("all");
-  useEffect(() => { fetch("/api/zones").then(r=>r.json()).then(setZones); }, []);
-  useEffect(() => { if(!selected) return setDetail(null); fetch("/api/vehicles/"+selected).then(r=>r.json()).then(setDetail).catch(()=>{}); }, [selected, vehicles[selected] && Math.floor(vehicles[selected].ts/5)]);
-  const list = useMemo(()=>Object.values(vehicles).sort((a,b)=>b.riskScore-a.riskScore), [vehicles]);
-  const shown = incidents.filter(i => filter==="all" ? i.type!=="geofence_info" : i.type===filter);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => { fetch("/api/zones").then(r => r.json()).then(setZones); const t = setInterval(() => setNow(Date.now()), 5000); return () => clearInterval(t); }, []);
+  useEffect(() => { if (!selected) return setDetail(null); fetch("/api/vehicles/" + selected).then(r => r.json()).then(setDetail).catch(() => {}); }, [selected, vehicles[selected] && Math.floor(vehicles[selected].ts / 5)]);
+  const list = useMemo(() => Object.values(vehicles).sort((a, b) => b.riskScore - a.riskScore), [vehicles]);
+  const shown = incidents.filter(i => filter === "all" ? i.severity !== "info" : i.type === filter);
   const counts = summary ? summary.incidentsLastHour : {};
-  const n = t => Object.values(counts[t]||{}).reduce((a,b)=>a+b,0);
-  return (<div className="min-h-screen p-4 space-y-4">
+  const n = t => Object.values(counts[t] || {}).reduce((a, b) => a + b, 0);
+  const avg = summary ? summary.avgRisk : null;
+  const avgLevel = avg == null ? "low" : avg < 30 ? "low" : avg < 60 ? "medium" : avg < 80 ? "high" : "critical";
+  const sel = selected ? vehicles[selected] : null;
+  const hour = [["Speeding", "overspeed"], ["Zone violations", "geofence"], ["Engine heat", "engine_temp"], ["Hard braking", "harsh_braking"]];
+
+  return (<div className="max-w-[1280px] mx-auto px-5 py-6 space-y-5">
     <header className="flex items-center justify-between">
-      <div className="flex items-center gap-3"><div className="w-9 h-9 rounded-lg bg-gradient-to-br from-sky-500 to-violet-600 flex items-center justify-center font-bold">FG</div>
-        <div><div className="font-semibold leading-tight">Fleet Guardian AI</div><div className="text-xs text-slate-400">Real-time fleet operations · powered by Condense</div></div></div>
-      <div className="flex items-center gap-2 text-xs"><span className={"w-2 h-2 rounded-full "+(live?"bg-emerald-400 animate-pulse":"bg-red-500")}></span>{live?"LIVE":"RECONNECTING"}{summary && <span className="text-slate-500">· source: {summary.source} · {summary.received} events</span>}</div>
+      <div className="flex items-center gap-2.5"><div className="w-7 h-7 rounded-lg bg-stone-900 text-white text-xs font-semibold flex items-center justify-center">FG</div>
+        <span className="font-semibold">Fleet Guardian</span></div>
+      <div className="flex items-center gap-2 text-[13px] muted"><span className={"w-2 h-2 rounded-full " + (live ? "bg-emerald-500" : "bg-red-500")}></span>{live ? "Live" : "Reconnecting…"}</div>
     </header>
-    <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-      <Kpi label="Total vehicles" value={summary?summary.totalVehicles:"–"} />
-      <Kpi label="Active vehicles" value={summary?summary.activeVehicles:"–"} color="#22c55e" sub="reporting in last 30s" />
-      <Kpi label="Critical alerts" value={summary?summary.criticalVehicles:"–"} color="#ef4444" sub="vehicles, last 30 min" />
-      <Kpi label="Avg fleet risk" value={summary?summary.avgRisk:"–"} color={summary?LEVEL_COLOR[summary.avgRisk<30?"low":summary.avgRisk<60?"medium":"high"]:undefined} sub="0–100, lower is safer" />
+
+    <section className="panel grid grid-cols-2 md:grid-cols-4 divide-x divide-stone-200">
+      <Stat label="Vehicles" value={summary ? summary.totalVehicles : "–"} hint="in your fleet" />
+      <Stat label="On the road" value={summary ? summary.activeVehicles : "–"} hint="reporting right now" />
+      <Stat label="Need attention" value={summary ? summary.criticalVehicles : "–"} hint="had a critical alert, last 30 min" color={summary && summary.criticalVehicles ? "#dc2626" : null} />
+      <Stat label="Fleet safety" value={avg == null ? "–" : Math.round(100 - avg)} hint={avg == null ? "" : "out of 100 · " + LEVELS[avgLevel].label} color={LEVELS[avgLevel].color} />
     </section>
-    <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-      <div className="card lg:col-span-2 p-2 h-[460px]"><FleetMap vehicles={vehicles} zones={zones} selected={selected} onSelect={setSelected} trail={detail&&detail.trail} /></div>
-      <div className="card h-[460px] overflow-auto"><Detail v={selected?vehicles[selected]:null} detail={detail} /></div>
+
+    <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+      <div className="panel lg:col-span-2 p-1.5 h-[520px]"><FleetMap vehicles={vehicles} zones={zones} selected={selected} onSelect={setSelected} trail={detail && detail.trail} /></div>
+      <div className="panel h-[520px] overflow-auto">
+        {sel ? <Detail v={sel} detail={detail} limits={summary && summary.limits} onBack={() => setSelected(null)} now={now} /> :
+          <div className="p-5">
+            <div className="text-[13px] font-medium">Vehicles</div>
+            <div className="text-xs muted mb-3">Highest risk first. Select one for details.</div>
+            <div className="divide-y divide-stone-100">{list.map(v => { const st = status(v); return (
+              <div key={v.deviceId} onClick={() => setSelected(v.deviceId)} className="flex items-center justify-between py-2.5 cursor-pointer hover:bg-stone-50 -mx-2 px-2 rounded-lg">
+                <div><div className="text-sm font-medium">{v.deviceId}</div><div className="text-xs" style={{ color: TONE[st.tone] }}>{st.text}</div></div>
+                <div className="flex items-center gap-3"><span className="text-xs muted tabular-nums">{Math.round(v.speed)} km/h</span><Pill level={v.riskLevel} score={v.riskScore} /></div></div>); })}</div>
+          </div>}
+      </div>
     </section>
-    <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-      <div className="card lg:col-span-1 p-4"><div className="text-xs uppercase tracking-wider text-slate-400 mb-2">Last hour</div>
-        <div className="grid grid-cols-2 gap-2 text-center">
-          {[["Geofence violations","geofence","#f97316"],["Speeding alerts","overspeed","#ef4444"],["Engine health","engine_temp","#eab308"],["Harsh braking","harsh_braking","#a78bfa"]].map(([l,t,c])=>
-            <div key={t} className="rounded-lg bg-slate-800/60 p-3"><div className="text-2xl font-semibold" style={{color:c}}>{n(t)}</div><div className="text-[11px] text-slate-400">{l}</div></div>)}</div>
-        <div className="text-xs uppercase tracking-wider text-slate-400 mt-4 mb-2">Vehicles by risk</div>
-        <div className="max-h-[230px] overflow-auto">{list.map(v=>
-          <div key={v.deviceId} onClick={()=>setSelected(v.deviceId)} className={"flex items-center gap-2 py-1.5 px-2 rounded cursor-pointer hover:bg-slate-800/70 "+(v.deviceId===selected?"bg-slate-800":"")}>
-            <span className="text-sm w-20">{v.deviceId}</span>
-            <div className="flex-1 h-2 rounded bg-slate-800"><div className="h-2 rounded" style={{width:v.riskScore+"%",background:LEVEL_COLOR[v.riskLevel]}}></div></div>
-            <span className="text-xs w-8 text-right">{v.riskScore}</span></div>)}</div></div>
-      <div className="card lg:col-span-2 p-4"><div className="flex items-center justify-between mb-2"><div className="text-xs uppercase tracking-wider text-slate-400">Incident history</div>
-        <div className="flex gap-1">{FILTERS.map(([k,l])=><button key={k} onClick={()=>setFilter(k)} className={"px-2 py-1 rounded text-xs "+(filter===k?"bg-sky-600 text-white":"bg-slate-800 text-slate-300")}>{l}</button>)}</div></div>
-        <div className="max-h-[360px] overflow-auto space-y-1">
-          {shown.length===0 && <div className="text-sm text-slate-500 p-3">No incidents yet.</div>}
-          {shown.map(i=><div key={i.id} onClick={()=>setSelected(i.deviceId)} className="flex items-center gap-3 text-sm py-1.5 px-2 rounded cursor-pointer hover:bg-slate-800/70">
-            <span className={"px-2 py-0.5 rounded border text-[10px] font-semibold uppercase "+SEV_STYLE[i.severity]}>{i.severity}</span>
-            <span className="text-[11px] text-slate-400 w-16">{TYPE_LABEL[i.type]||i.type}</span>
-            <span className="flex-1 truncate">{i.deviceId} — {i.title}</span>
-            <span className="text-xs text-slate-500">{fmtTime(i.ts)}</span></div>)}</div></div>
+
+    <section className="panel p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-1">
+        <div><div className="text-[13px] font-medium">What happened</div>
+          <div className="text-xs muted mt-0.5">Last hour: {hour.map(([l, t]) => n(t) + " " + l.toLowerCase()).join(" · ")}</div></div>
+        <div className="flex gap-1">{FILTERS.map(([k, l]) => <button key={k} onClick={() => setFilter(k)} className={"px-3 py-1.5 rounded-full text-xs " + (filter === k ? "bg-stone-900 text-white" : "bg-stone-100 text-stone-600 hover:bg-stone-200")}>{l}</button>)}</div>
+      </div>
+      <div className="max-h-[320px] overflow-auto divide-y divide-stone-100 mt-2">
+        {shown.length === 0 && <div className="text-sm muted py-6 text-center">Nothing to report. All quiet.</div>}
+        {shown.map(i => (
+          <div key={i.id} onClick={() => setSelected(i.deviceId)} className="flex items-center gap-3 py-2.5 cursor-pointer hover:bg-stone-50 -mx-2 px-2 rounded-lg">
+            <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ background: i.severity === "critical" ? "#dc2626" : "#d97706" }}></span>
+            <span className="text-sm font-medium w-20 flex-shrink-0">{i.deviceId}</span>
+            <span className="text-sm flex-1">{say(i)}</span>
+            <span className="text-xs muted whitespace-nowrap">{ago(i.ts, now)}</span></div>))}
+      </div>
     </section>
+    <footer className="text-center text-xs muted pb-2">Powered by Condense{summary ? " · source: " + summary.source : ""}</footer>
   </div>);
 }
 ReactDOM.createRoot(document.getElementById("root")).render(<App />);

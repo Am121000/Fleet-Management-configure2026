@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -85,11 +86,15 @@ class App:
                                  for lvl in ("low", "medium", "high", "critical")},
             "source": self.s.source, "received": self.stats["received"], "rejected": self.stats["rejected"],
             "now": now,
+            "limits": {"speed": self.s.risk.speed_limit_kmh, "tempWarn": self.s.risk.temp_warn_c,
+                       "tempCritical": self.s.risk.temp_critical_c},
         }
 
 
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     settings = settings or Settings()
+    if settings.source == "sim" and "DB_PATH" not in os.environ:
+        settings.db_path = ":memory:"   # demo data stays fresh on every start
     core = App(settings)
 
     @asynccontextmanager

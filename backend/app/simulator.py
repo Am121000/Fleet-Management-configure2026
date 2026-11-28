@@ -44,15 +44,16 @@ class SimVehicle:
                 self.heat = 25
             elif act == "brake":
                 self.speed = 85
-        if self.burst == 0 and r.random() < 0.01:
+        if self.burst == 0 and r.random() < 0.003:
             self.burst = r.randint(6, 14)
-        if self.heat == 0 and r.random() < 0.004:
+        if self.heat == 0 and r.random() < 0.0012:
             self.heat = r.randint(15, 30)
-        if r.random() < 0.006 and self.speed > 50:
+        if r.random() < 0.0015 and self.speed > 60:
             self.speed = max(5, self.speed - r.uniform(30, 55))   # harsh braking
         target = r.uniform(95, 118) if self.burst > 0 else r.uniform(30, 60)
         self.burst = max(0, self.burst - 1)
-        self.speed = max(0.0, self.speed + (target - self.speed) * 0.35 + r.uniform(-3, 3))
+        delta = (target - self.speed) * 0.35 + r.uniform(-3, 3)
+        self.speed = max(0.0, self.speed + max(-9.0, delta))   # gentle slowdowns; harsh braking is its own event
         if self.heat > 0:
             self.temp += r.uniform(1.0, 2.2)
             self.heat -= 1
@@ -69,7 +70,7 @@ class SimVehicle:
         else:
             self.heading += r.uniform(-12, 12)
             off_lat, off_lon = (self.lat - CENTER[0]) * 111000.0, (self.lon - CENTER[1]) * 108000.0
-            if math.hypot(off_lat, off_lon) > 7600:           # drift back toward the city
+            if math.hypot(off_lat, off_lon) > 6400:           # drift back toward the city
                 self.heading = math.degrees(math.atan2(-off_lon, -off_lat)) % 360
         dist = self.speed / 3.6 * dt * scale
         self.lat += dist * math.cos(math.radians(self.heading)) / 111000.0
