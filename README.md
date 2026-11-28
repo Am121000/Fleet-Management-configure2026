@@ -41,7 +41,7 @@ consecutive events (>= 15 km/h per second, 10 s cooldown).
 
 ```bash
 cd backend
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+python3 -m venv .venv && .venv/bin/pip install -r ../requirements-dev.txt
 .venv/bin/python -m pytest -q tests
 .venv/bin/uvicorn app.main:app --port 8000
 ```

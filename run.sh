@@ -15,7 +15,7 @@ MODE="${1:-sim}"
 if [ ! -x "$BACKEND/.venv/bin/python" ]; then
   echo "Creating virtualenv and installing dependencies..."
   python3 -m venv "$BACKEND/.venv"
-  "$BACKEND/.venv/bin/pip" install -q -r "$BACKEND/requirements.txt"
+  "$BACKEND/.venv/bin/pip" install -q -r "$ROOT/requirements-dev.txt"
 fi
 PY="$BACKEND/.venv/bin/python"
 
