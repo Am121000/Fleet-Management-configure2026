@@ -1,291 +1,117 @@
-# 🚛 Fleet Guardian AI
-### Intelligent Fleet Monitoring, Real-Time Telemetry & Predictive Risk Intelligence
+# Fleet Guardian AI
 
-<p align="center">
-  <strong>Turning vehicle telemetry into actionable fleet intelligence.</strong>
-</p>
+Real-time fleet intelligence on Condense: live tracking, overspeed / geofence / engine-temperature /
+harsh-braking detection, and an **explainable 0-100 risk score per vehicle**.
 
-Fleet Guardian AI is a real-time fleet monitoring and intelligence platform designed to help fleet operators gain visibility into vehicle activity, identify operational risks, and respond to critical events before they escalate.
+## Status (what is actually built and tested)
 
-Powered by **Condense's real-time data streaming capabilities** and **Vapr AI**, the platform processes vehicle telemetry, detects anomalies, evaluates vehicle risk, and delivers actionable insights through a centralized fleet intelligence dashboard.
-
----
-
-## 📌 Table of Contents
-
-- [The Problem](#-the-problem)
-- [Our Solution](#-our-solution)
-- [Key Capabilities](#-key-capabilities)
-- [System Architecture](#-system-architecture)
-- [Functional Requirements](#-functional-requirements)
-- [Non-Functional Requirements](#-non-functional-requirements)
-- [Technology Stack](#-technology-stack)
-- [Project Roadmap](#-project-roadmap)
-- [Getting Started](#-getting-started)
-- [Team](#-team)
-
----
-
-## 🚨 The Problem
-
-Modern fleet operations generate large volumes of vehicle telemetry, but turning this data into timely and meaningful decisions remains a challenge.
-
-Fleet operators often struggle with:
-
-- Limited real-time visibility into vehicle locations and operational status.
-- Delayed identification of overspeeding and unsafe driving conditions.
-- Difficulty detecting abnormal engine conditions before they become serious failures.
-- Manual monitoring of geofence violations and route deviations.
-- Fragmented telemetry data across multiple systems.
-- Lack of a unified view of vehicle health and fleet-wide operational risk.
-
-**The result:** delayed responses, increased operational costs, vehicle downtime, and avoidable safety risks.
-
-## 💡 Our Solution
-
-Fleet Guardian AI introduces an intelligent, event-driven fleet monitoring system that transforms raw vehicle telemetry into actionable operational insights.
-
-The platform continuously processes vehicle events, evaluates configurable safety and health conditions, calculates explainable risk scores, and routes critical alerts to the appropriate monitoring workflows.
-
-Our objective is simple:
-
-**Move fleet management from reactive monitoring to proactive intelligence.**
-
-## ⚡ Key Capabilities
-
-| Capability | Description |
+| Area | State |
 |---|---|
-| 📍 Live Fleet Tracking | Monitor vehicle locations and movement in real time. |
-| 🚦 Overspeed Detection | Identify vehicles exceeding configurable speed thresholds. |
-| 🗺️ Geofence Intelligence | Detect vehicle entry into and exit from predefined geographical zones. |
-| 🌡️ Engine Anomaly Detection | Identify abnormal engine temperature and other telemetry conditions. |
-| 🧠 Vehicle Risk Scoring | Generate explainable risk scores based on detected events. |
-| 🚨 Intelligent Alerting | Prioritize and route critical events for faster response. |
-| 📊 Fleet Analytics | Visualize fleet activity, vehicle health, and incident trends. |
-| 📜 Event History | Maintain a historical record of vehicle telemetry and detected incidents. |
+| Telemetry validation + normalisation | Done, unit-tested |
+| Overspeed, geofence enter/exit, engine temp, harsh braking (derived) | Done, unit-tested |
+| Explainable risk score (per-signal caps, episode dedupe, rolling window, repeat bonus) | Done, unit-tested |
+| Critical vs normal severity, incident history (SQLite) | Done, tested via API |
+| REST API + WebSocket live stream | Done, tested (`pytest`: 14 passing) |
+| Dashboard (KPIs, live map, zones, vehicle detail, incident feed, filters) | Done, verified in a browser against the built-in simulator |
+| Condense **HTTP output -> `/api/ingest`** | Endpoint implemented and tested; **connector not deployed yet** |
+| Condense **Kafka consumer** (`SOURCE=kafka`) | Implemented, **not tested against a live cluster** (no credentials yet) |
+| Condense Simulator / Geofence / Alerts / Split deployment | **Not done** - needs console access (see below) |
+| P1 / P2 (NL explanations, recommendations, predictive maintenance, route deviation) | Not started |
 
-## 🏗️ System Architecture
+## Architecture
 
-The platform follows an event-driven architecture designed to process continuous streams of vehicle telemetry.
-
-```mermaid
-flowchart LR
-    A[Vehicle Telemetry / Data Simulator] --> B[Condense Streaming Pipeline]
-    B --> C[Data Normalization]
-    C --> D[Geofence & Alert Detection]
-    D --> E[Fleet Intelligence Engine]
-    E --> F{Event Classification}
-    F -->|Normal Events| G[Historical Storage]
-    F -->|Critical Events| H[Alert Processing]
-    G --> I[Backend API]
-    H --> I
-    I --> J[Fleet Guardian Dashboard]
+```
+Condense Data Simulator --> Kafka topic --+--> (A) HTTP Output connector --> POST /api/ingest --+
+                                          +--> (B) Kafka consumer (SOURCE=kafka) -------------+
+                                                                                              v
+                                     FastAPI: validate -> geofence -> detectors -> risk engine -> SQLite
+                                                                                              |
+                                                          REST /api/*  +  WebSocket /ws  -->  React dashboard
 ```
 
-**High-level processing flow:**
+Detection and scoring run in this app (not in Condense custom transforms) because Condense does not
+document state storage for custom transforms, and per-vehicle risk needs state. Condense is the ingestion
+and streaming backbone.
 
-1. **Data Ingestion:** Vehicle telemetry is received through supported data sources or simulated vehicle events.
-2. **Stream Processing:** Condense processes incoming events through configurable pipeline components.
-3. **Event Detection:** Geofence rules, overspeed conditions, and engine anomalies are evaluated.
-4. **Risk Intelligence:** The Fleet Intelligence Engine calculates vehicle risk scores and classifies events.
-5. **Event Routing:** Normal and critical events are routed to their respective processing workflows.
-6. **Visualization:** Processed information is exposed through backend services and presented on the dashboard.
+Input schema (Condense Telematics simulator): `deviceId, timestamp, latitude, longitude, speed, fuelLevel,
+engineTemperature, ignition`. There is no braking field, so harsh braking is derived from the speed drop between
+consecutive events (>= 15 km/h per second, 10 s cooldown).
 
-*The architecture will evolve as the implementation progresses.*
-
-## 📋 Functional Requirements
-
-Functional requirements define what Fleet Guardian AI must do.
-
-### FR-01: Vehicle Telemetry Ingestion
-- The system shall ingest vehicle telemetry from supported data sources.
-- The system shall support simulated telemetry for development and demonstration.
-- Each telemetry event shall contain a vehicle identifier, timestamp, and relevant vehicle metrics.
-- The system shall validate incoming telemetry before processing.
-
-### FR-02: Real-Time Vehicle Monitoring
-- The system shall display the latest available location of each vehicle.
-- The system shall display vehicle speed and operational status.
-- The system shall update vehicle information as new telemetry is received.
-- The system shall provide a consolidated fleet overview.
-
-### FR-03: Overspeed Detection
-- The system shall detect vehicles exceeding configurable speed limits.
-- The system shall generate an overspeed event containing vehicle details and event timestamp.
-- The system shall classify overspeed events according to configured severity rules.
-
-### FR-04: Geofence Monitoring
-- The system shall support predefined geographical boundaries.
-- The system shall detect vehicle entry into and exit from configured geofences.
-- The system shall generate corresponding geofence events.
-- The system shall make geofence violations visible on the dashboard.
-
-### FR-05: Engine Health Monitoring
-- The system shall monitor available engine telemetry, including engine temperature.
-- The system shall identify values exceeding configured operational thresholds.
-- The system shall generate alerts for abnormal engine conditions.
-- The system shall retain detected engine anomalies for historical analysis.
-
-### FR-06: Intelligent Vehicle Risk Scoring
-- The system shall calculate a risk score for each monitored vehicle.
-- Risk calculations shall consider configurable operational and safety conditions.
-- The system shall classify vehicles into risk categories.
-- The system shall provide an explanation of the factors contributing to each risk score.
-
-### FR-07: Alert Management
-- The system shall generate alerts for critical vehicle events.
-- Alerts shall include vehicle identification, event type, severity, timestamp, and relevant telemetry.
-- The system shall distinguish between normal and critical events.
-- The dashboard shall provide visibility into active and historical alerts.
-
-### FR-08: Fleet Analytics & Historical Data
-- The system shall maintain historical vehicle telemetry and incident records.
-- The dashboard shall display fleet-level statistics.
-- The system shall provide vehicle-specific event history.
-- The system shall support analysis of vehicle activity and detected incidents.
-
-## 🛡️ Non-Functional Requirements
-
-Non-functional requirements define how reliably, efficiently, and securely Fleet Guardian AI should operate.
-
-### NFR-01: Performance
-- The platform should process incoming telemetry with minimal processing delay.
-- Dashboard updates should reflect newly processed events with minimal latency.
-- APIs should respond efficiently under expected demonstration workloads.
-
-### NFR-02: Scalability
-- The architecture should support increasing numbers of monitored vehicles.
-- The streaming pipeline should support continuous event ingestion.
-- Processing components should be designed to scale independently where practical.
-
-### NFR-03: Reliability & Availability
-- The system should handle temporary interruptions in telemetry sources gracefully.
-- Processing failures should be logged and observable.
-- Critical events should not be silently discarded.
-- The system should support recovery from transient service failures.
-
-### NFR-04: Data Integrity
-- Incoming telemetry should be validated before processing.
-- Events should include consistent vehicle identifiers and timestamps.
-- Duplicate or delayed events should be handled safely.
-- Historical records should preserve the original event context.
-
-### NFR-05: Security
-- APIs and system integrations should use appropriate authentication and authorization.
-- Sensitive configuration and credentials should not be committed to source control.
-- Data transmission should use secure communication protocols where supported.
-- Access to operational information should follow least-privilege principles.
-
-### NFR-06: Maintainability
-- The codebase should use modular and clearly defined components.
-- Business rules and alert thresholds should be configurable.
-- Components should include appropriate logging and error handling.
-- Documentation should be maintained alongside implementation changes.
-
-### NFR-07: Observability
-- The system should expose meaningful application logs.
-- Processing errors and critical failures should be identifiable.
-- Key processing and system health metrics should be measurable.
-
-### NFR-08: Usability
-- The dashboard should provide a clear overview of fleet health.
-- Critical events should be visually distinguishable from normal events.
-- Vehicle risk information should be easy to understand.
-- The interface should support efficient navigation between fleet, vehicle, and incident views.
-
-## 🧰 Technology Stack
-
-| Layer | Technology |
-|---|---|
-| Streaming & Data Processing | Condense |
-| Engineering AI Assistant | Vapr AI |
-| Data Simulation | Condense Data Simulator |
-| Backend | Python, FastAPI |
-| Frontend | React |
-| Streaming / Messaging | Kafka (subject to pipeline configuration) |
-| Database | PostgreSQL or MongoDB |
-| Real-Time Updates | WebSockets / HTTP |
-| Version Control | Git & GitHub |
-
-*The final technology choices will reflect the components successfully integrated into the working implementation.*
-
-## 🗺️ Project Roadmap
-
-- [ ] Establish Condense workspace and pipeline.
-- [ ] Configure a simulated vehicle telemetry source.
-- [ ] Validate end-to-end telemetry ingestion.
-- [ ] Implement telemetry normalization and validation.
-- [ ] Configure overspeed and geofence detection.
-- [ ] Implement engine anomaly detection.
-- [ ] Develop the Fleet Intelligence and risk-scoring engine.
-- [ ] Configure normal and critical event routing.
-- [ ] Implement backend APIs.
-- [ ] Develop the live fleet monitoring dashboard.
-- [ ] Integrate historical event storage.
-- [ ] Test end-to-end event processing.
-- [ ] Prepare the final demonstration.
-
-## 🚀 Getting Started
-
-### Prerequisites
-
-- Python 3.11+
-- Node.js and npm
-- Git
-- Access to a configured Condense workspace
-
-### Clone the Repository
+## Run locally (no Condense needed)
 
 ```bash
-git clone <YOUR_GITHUB_REPOSITORY_URL>
-cd fleet-guardian-ai
+cd backend
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pytest -q tests
+.venv/bin/uvicorn app.main:app --port 8000
 ```
 
-### Project Structure
+Open http://localhost:8000. The built-in simulator emits the same schema as the Condense simulator and
+includes scripted misbehaving vehicles so the demo always has signal. The frontend is a single HTML file
+(React, Tailwind, Leaflet from CDNs), so no Node build step is required.
 
-```text
-fleet-guardian-ai/
-│
-├── backend/
-│   ├── app/
-│   │   ├── api/
-│   │   ├── services/
-│   │   ├── models/
-│   │   └── core/
-│   └── requirements.txt
-│
-├── frontend/
-│   ├── src/
-│   │   ├── components/
-│   │   ├── pages/
-│   │   ├── services/
-│   │   └── hooks/
-│   └── package.json
-│
-├── condense/
-│   ├── pipelines/
-│   └── transforms/
-│
-├── docs/
-│   ├── architecture.md
-│   └── requirements.md
-│
-├── .gitignore
-└── README.md
+Docker: `docker build -t fleet-guardian . && docker run -p 8000:8000 -v fg-data:/data fleet-guardian`
+
+## Connect to Condense
+
+1. In the Condense console create the topic (e.g. `vehicle_telematics`); topics must exist before deploying.
+2. Deploy **Data Simulator**: Type = *Telematics Data Simulator*, Time Interval >= 1000 ms, Publish Topic = your topic.
+3. Pick one delivery path:
+   - **HTTP output (simplest)**: deploy the HTTP Output connector with Input Kafka Topic = your topic,
+     Method = POST, Content Type = JSON, Endpoint URL = a public HTTPS URL of this app + `/api/ingest`
+     (host it, or use a tunnel such as cloudflared/ngrok; the URL must be reachable from Condense).
+     If you set `INGEST_TOKEN`, add header `Authorization: Bearer <token>`. Use Retry error handling.
+     Run the app with `SOURCE=http`.
+   - **Kafka consumer**: set the `KAFKA_*` variables from `.env.example` (from Broker Registry / Kafka Management)
+     and run with `SOURCE=kafka`. Needs `aiokafka` (in requirements). External-client onboarding on the managed
+     cluster is flagged "not fully defined" in the Condense docs, so confirm credentials with the Condense mentors.
+   Kafka steps: `cp .env.example .env`, fill the `KAFKA_*` values, then verify before running the app:
+
+   ```bash
+   cd backend && set -a && . ../.env && set +a
+   .venv/bin/python scripts/check_kafka.py     # connects, lists partitions, validates 5 recent messages
+   SOURCE=kafka .venv/bin/uvicorn app.main:app --port 8000
+   curl localhost:8000/api/health              # shows kafka.connected / kafka.error
+   ```
+
+   The consumer reconnects with backoff and reports its error in `/api/health`.
+4. Optional: Geofence / Alerts / Split transforms can sit between the simulator and the app. Their config forms and
+   output schemas are not documented, so the app does its own geofencing and alerting instead.
+   Each deployed component counts toward your services-per-environment allowance.
+
+## Risk scoring (see `backend/app/config.py`)
+
+Incidents are episodes (a 40-event overspeed is one incident). Only episodes in the last 30 minutes count.
+
+| Signal | Points | Cap |
+|---|---|---|
+| Overspeed | 8 + 1/3 point per km/h over limit at peak, max 20 per episode | 40 |
+| Geofence violation (enter restricted / leave allowed area) | 15 each | 30 |
+| Engine temperature | 10 (>= 100 C) or 20 (>= 110 C) per episode | 30 |
+| Harsh braking | 6 each | 18 |
+| Repeat incidents (>= 4 episodes) | +10 | 10 |
+
+Total is capped at 100. Every vehicle exposes the contributing signals in `explanation`. All thresholds are
+environment-configurable.
+
+## Custom geofences
+
+Set `ZONES_FILE` to a JSON list. `kind` is `restricted` (entering is a violation) or `allowed` (leaving is a violation):
+
+```json
+[{"id":"depot","name":"Depot","kind":"allowed","shape":"circle","center":[12.97,77.59],"radius_m":3000},
+ {"id":"hazmat","name":"Hazmat","kind":"restricted","shape":"polygon","points":[[12.96,77.60],[12.96,77.61],[12.95,77.61]]}]
 ```
 
-*The directory structure is a proposed starting point and will be updated to match the actual implementation.*
+## API
 
-## 👥 Team
+`POST /api/ingest`, `GET /api/health`, `/api/summary`, `/api/vehicles`, `/api/vehicles/{id}`,
+`/api/incidents?severity=&type=&device=&limit=`, `/api/zones`, `WS /ws`.
 
-Built by a two-member engineering team for **Configure 2026 Hackathon**.
+## Layout
 
-Our focus: combining real-time data streaming, intelligent event processing, and an intuitive operational dashboard to solve real-world fleet management challenges.
-
----
-
-## 🎯 Project Vision
-
-Fleet Guardian AI aims to make fleet operations smarter, safer, and more proactive.
-
-**Every vehicle generates data. We turn that data into decisions.**
+```
+backend/app/   config.py geofence.py engine.py store.py simulator.py kafka_input.py main.py
+backend/tests/ test_engine.py test_api.py
+frontend/index.html
+```

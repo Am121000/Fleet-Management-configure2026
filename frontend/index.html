@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fleet Guardian AI</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
+<style>
+  body { background:#0b1120; color:#e2e8f0; font-family: Inter, system-ui, sans-serif; }
+  .leaflet-container { background:#0b1120; border-radius:12px; }
+  .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(0.85) contrast(0.9) saturate(0.6); }
+  .card { background:#111a2e; border:1px solid #1e2a44; border-radius:12px; }
+  ::-webkit-scrollbar { width:8px } ::-webkit-scrollbar-thumb { background:#25324f; border-radius:8px }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useRef, useMemo } = React;
+const LEVEL_COLOR = { low:"#22c55e", medium:"#eab308", high:"#f97316", critical:"#ef4444" };
+const SEV_STYLE = { critical:"bg-red-500/15 text-red-300 border-red-500/40", warning:"bg-amber-500/15 text-amber-300 border-amber-500/40", info:"bg-sky-500/10 text-sky-300 border-sky-500/30" };
+const TYPE_LABEL = { overspeed:"Speeding", geofence:"Geofence", engine_temp:"Engine", harsh_braking:"Braking", geofence_info:"Zone" };
+const FILTERS = [["all","All"],["geofence","Geofence"],["overspeed","Speeding"],["engine_temp","Engine"],["harsh_braking","Braking"]];
+const fmtTime = ts => new Date(ts*1000).toLocaleTimeString();
+
+function useFleet() {
+  const [vehicles, setVehicles] = useState({});
+  const [incidents, setIncidents] = useState([]);
+  const [summary, setSummary] = useState(null);
+  const [live, setLive] = useState(false);
+  useEffect(() => {
+    let ws, stop = false, timer;
+    const loadStatic = async () => {
+      const [i, s] = await Promise.all([fetch("/api/incidents?limit=150").then(r=>r.json()), fetch("/api/summary").then(r=>r.json())]);
+      setIncidents(i.filter(x=>x.severity!=="info" || true)); setSummary(s);
+    };
+    const connect = () => {
+      ws = new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws");
+      ws.onopen = () => { setLive(true); loadStatic(); };
+      ws.onclose = () => { setLive(false); if(!stop) timer = setTimeout(connect, 2000); };
+      ws.onmessage = m => {
+        const msg = JSON.parse(m.data);
+        if (msg.type==="snapshot") setVehicles(Object.fromEntries(msg.data.map(v=>[v.deviceId,v])));
+        else if (msg.type==="vehicle") setVehicles(p=>({...p,[msg.data.deviceId]:msg.data}));
+        else if (msg.type==="incident") setIncidents(p=>[msg.data,...p].slice(0,300));
+      };
+    };
+    connect();
+    const poll = setInterval(()=>fetch("/api/summary").then(r=>r.json()).then(setSummary).catch(()=>{}), 3000);
+    return () => { stop=true; clearTimeout(timer); clearInterval(poll); ws && ws.close(); };
+  }, []);
+  return { vehicles, incidents, summary, live };
+}
+
+function Kpi({ label, value, sub, color }) {
+  return (<div className="card p-4"><div className="text-xs uppercase tracking-wider text-slate-400">{label}</div>
+    <div className="text-3xl font-semibold mt-1" style={{color}}>{value}</div>{sub && <div className="text-xs text-slate-500 mt-1">{sub}</div>}</div>);
+}
+
+function FleetMap({ vehicles, zones, selected, onSelect, trail }) {
+  const ref = useRef(null), map = useRef(null), markers = useRef({}), trailLine = useRef(null);
+  useEffect(() => {
+    map.current = L.map(ref.current, { zoomControl:true }).setView([12.9716,77.5946], 12);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom:19, attribution:"&copy; OpenStreetMap contributors" }).addTo(map.current);
+    setTimeout(() => map.current && map.current.invalidateSize(), 300);
+    return () => map.current.remove();
+  }, []);
+  useEffect(() => {
+    zones.forEach(z => {
+      const style = z.kind==="restricted" ? { color:"#ef4444", fillColor:"#ef4444", fillOpacity:0.15, weight:1.5 } : { color:"#38bdf8", fillOpacity:0, weight:1.5, dashArray:"6 6", interactive:false };
+      const shape = z.shape==="circle" ? L.circle(z.center, { radius:z.radius_m, ...style }) : L.polygon(z.points, style);
+      if (z.kind==="restricted") shape.bindTooltip(z.name+" (restricted)");
+      shape.addTo(map.current).bringToBack();
+    });
+  }, [zones]);
+  useEffect(() => {
+    Object.values(vehicles).forEach(v => {
+      if (v.lat==null) return;
+      const color = LEVEL_COLOR[v.riskLevel], sel = v.deviceId===selected;
+      let m = markers.current[v.deviceId];
+      if (!m) { m = L.circleMarker([v.lat,v.lon], { radius:7 }).addTo(map.current); m.on("click", ()=>onSelect(v.deviceId)); markers.current[v.deviceId]=m; }
+      m.setLatLng([v.lat,v.lon]); m.setStyle({ color: sel?"#fff":color, fillColor:color, fillOpacity:0.9, weight: sel?3:1.5, radius: sel?10:7 });
+      m.bindTooltip(v.deviceId+" · risk "+v.riskScore+" · "+Math.round(v.speed)+" km/h");
+    });
+  }, [vehicles, selected]);
+  useEffect(() => {
+    if (trailLine.current) { trailLine.current.remove(); trailLine.current = null; }
+    if (trail && trail.length > 1) trailLine.current = L.polyline(trail.map(p=>[p.lat,p.lon]), { color:"#a78bfa", weight:3, opacity:0.8 }).addTo(map.current);
+  }, [trail]);
+  return <div ref={ref} className="w-full h-full min-h-[380px]" />;
+}
+
+function Detail({ v, detail }) {
+  if (!v) return <div className="text-slate-500 text-sm p-4">Select a vehicle on the map or in the table.</div>;
+  return (<div className="p-4 space-y-3">
+    <div className="flex items-center justify-between"><div className="text-lg font-semibold">{v.deviceId}</div>
+      <span className="px-2 py-1 rounded text-xs font-semibold" style={{background:LEVEL_COLOR[v.riskLevel]+"22",color:LEVEL_COLOR[v.riskLevel]}}>RISK {v.riskScore} · {v.riskLevel.toUpperCase()}</span></div>
+    <div className="grid grid-cols-3 gap-2 text-center">
+      {[["Speed",Math.round(v.speed)+" km/h"],["Engine",v.engineTemperature!=null?Math.round(v.engineTemperature)+" °C":"–"],["Fuel",v.fuelLevel!=null?Math.round(v.fuelLevel)+"%":"–"]].map(([k,val])=>
+        <div key={k} className="rounded-lg bg-slate-800/60 p-2"><div className="text-[10px] uppercase text-slate-400">{k}</div><div className="font-semibold">{val}</div></div>)}
+    </div>
+    {v.violations.length>0 && <div className="text-xs text-red-300">In violation: {v.violations.join(", ")}</div>}
+    <div><div className="text-xs uppercase tracking-wider text-slate-400 mb-1">Why this score</div>
+      {v.explanation.length===0 ? <div className="text-sm text-slate-500">No contributing signals in the current window.</div> :
+        v.explanation.map(p=><div key={p.signal} className="flex justify-between gap-3 text-sm py-1 border-b border-slate-800"><span className="text-slate-300">{p.detail}</span><span className="font-semibold text-amber-300 whitespace-nowrap">+{p.points}</span></div>)}</div>
+    {detail && detail.incidents.length>0 && <div><div className="text-xs uppercase tracking-wider text-slate-400 mb-1">Recent incidents</div>
+      {detail.incidents.slice(0,5).map(i=><div key={i.id} className="text-xs text-slate-400 py-0.5">{fmtTime(i.ts)} · {i.title}</div>)}</div>}
+  </div>);
+}
+
+function App() {
+  const { vehicles, incidents, summary, live } = useFleet();
+  const [zones, setZones] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [detail, setDetail] = useState(null);
+  const [filter, setFilter] = useState("all");
+  useEffect(() => { fetch("/api/zones").then(r=>r.json()).then(setZones); }, []);
+  useEffect(() => { if(!selected) return setDetail(null); fetch("/api/vehicles/"+selected).then(r=>r.json()).then(setDetail).catch(()=>{}); }, [selected, vehicles[selected] && Math.floor(vehicles[selected].ts/5)]);
+  const list = useMemo(()=>Object.values(vehicles).sort((a,b)=>b.riskScore-a.riskScore), [vehicles]);
+  const shown = incidents.filter(i => filter==="all" ? i.type!=="geofence_info" : i.type===filter);
+  const counts = summary ? summary.incidentsLastHour : {};
+  const n = t => Object.values(counts[t]||{}).reduce((a,b)=>a+b,0);
+  return (<div className="min-h-screen p-4 space-y-4">
+    <header className="flex items-center justify-between">
+      <div className="flex items-center gap-3"><div className="w-9 h-9 rounded-lg bg-gradient-to-br from-sky-500 to-violet-600 flex items-center justify-center font-bold">FG</div>
+        <div><div className="font-semibold leading-tight">Fleet Guardian AI</div><div className="text-xs text-slate-400">Real-time fleet operations · powered by Condense</div></div></div>
+      <div className="flex items-center gap-2 text-xs"><span className={"w-2 h-2 rounded-full "+(live?"bg-emerald-400 animate-pulse":"bg-red-500")}></span>{live?"LIVE":"RECONNECTING"}{summary && <span className="text-slate-500">· source: {summary.source} · {summary.received} events</span>}</div>
+    </header>
+    <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <Kpi label="Total vehicles" value={summary?summary.totalVehicles:"–"} />
+      <Kpi label="Active vehicles" value={summary?summary.activeVehicles:"–"} color="#22c55e" sub="reporting in last 30s" />
+      <Kpi label="Critical alerts" value={summary?summary.criticalVehicles:"–"} color="#ef4444" sub="vehicles, last 30 min" />
+      <Kpi label="Avg fleet risk" value={summary?summary.avgRisk:"–"} color={summary?LEVEL_COLOR[summary.avgRisk<30?"low":summary.avgRisk<60?"medium":"high"]:undefined} sub="0–100, lower is safer" />
+    </section>
+    <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div className="card lg:col-span-2 p-2 h-[460px]"><FleetMap vehicles={vehicles} zones={zones} selected={selected} onSelect={setSelected} trail={detail&&detail.trail} /></div>
+      <div className="card h-[460px] overflow-auto"><Detail v={selected?vehicles[selected]:null} detail={detail} /></div>
+    </section>
+    <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div className="card lg:col-span-1 p-4"><div className="text-xs uppercase tracking-wider text-slate-400 mb-2">Last hour</div>
+        <div className="grid grid-cols-2 gap-2 text-center">
+          {[["Geofence violations","geofence","#f97316"],["Speeding alerts","overspeed","#ef4444"],["Engine health","engine_temp","#eab308"],["Harsh braking","harsh_braking","#a78bfa"]].map(([l,t,c])=>
+            <div key={t} className="rounded-lg bg-slate-800/60 p-3"><div className="text-2xl font-semibold" style={{color:c}}>{n(t)}</div><div className="text-[11px] text-slate-400">{l}</div></div>)}</div>
+        <div className="text-xs uppercase tracking-wider text-slate-400 mt-4 mb-2">Vehicles by risk</div>
+        <div className="max-h-[230px] overflow-auto">{list.map(v=>
+          <div key={v.deviceId} onClick={()=>setSelected(v.deviceId)} className={"flex items-center gap-2 py-1.5 px-2 rounded cursor-pointer hover:bg-slate-800/70 "+(v.deviceId===selected?"bg-slate-800":"")}>
+            <span className="text-sm w-20">{v.deviceId}</span>
+            <div className="flex-1 h-2 rounded bg-slate-800"><div className="h-2 rounded" style={{width:v.riskScore+"%",background:LEVEL_COLOR[v.riskLevel]}}></div></div>
+            <span className="text-xs w-8 text-right">{v.riskScore}</span></div>)}</div></div>
+      <div className="card lg:col-span-2 p-4"><div className="flex items-center justify-between mb-2"><div className="text-xs uppercase tracking-wider text-slate-400">Incident history</div>
+        <div className="flex gap-1">{FILTERS.map(([k,l])=><button key={k} onClick={()=>setFilter(k)} className={"px-2 py-1 rounded text-xs "+(filter===k?"bg-sky-600 text-white":"bg-slate-800 text-slate-300")}>{l}</button>)}</div></div>
+        <div className="max-h-[360px] overflow-auto space-y-1">
+          {shown.length===0 && <div className="text-sm text-slate-500 p-3">No incidents yet.</div>}
+          {shown.map(i=><div key={i.id} onClick={()=>setSelected(i.deviceId)} className="flex items-center gap-3 text-sm py-1.5 px-2 rounded cursor-pointer hover:bg-slate-800/70">
+            <span className={"px-2 py-0.5 rounded border text-[10px] font-semibold uppercase "+SEV_STYLE[i.severity]}>{i.severity}</span>
+            <span className="text-[11px] text-slate-400 w-16">{TYPE_LABEL[i.type]||i.type}</span>
+            <span className="flex-1 truncate">{i.deviceId} — {i.title}</span>
+            <span className="text-xs text-slate-500">{fmtTime(i.ts)}</span></div>)}</div></div>
+    </section>
+  </div>);
+}
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
