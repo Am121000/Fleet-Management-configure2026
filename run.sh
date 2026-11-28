@@ -39,6 +39,28 @@ load_env() {
 }
 
 cd "$BACKEND"
+
+# If the port is taken (e.g. an old server is still running), use the next free one.
+free_port() {
+  "$PY" - "$1" <<'PYEOF'
+import socket, sys
+p = int(sys.argv[1])
+for port in range(p, p + 20):
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", port)); s.close(); print(port); break
+    except OSError:
+        s.close()
+else:
+    print(p)
+PYEOF
+}
+case "$MODE" in sim|kafka)
+  WANTED="$PORT"; PORT="$(free_port "$PORT")"
+  [ "$PORT" != "$WANTED" ] && echo "Port $WANTED is busy, using $PORT instead."
+  ;;
+esac
+
 case "$MODE" in
   sim)
     export SOURCE=sim
