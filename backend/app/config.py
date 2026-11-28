@@ -81,3 +81,5 @@ class Settings:
     risk: RiskConfig = field(default_factory=RiskConfig)
     forecast: ForecastConfig = field(default_factory=ForecastConfig)
     stations_file: str = field(default_factory=lambda: os.getenv("STATIONS_FILE", ""))
+    roads_file: str = field(default_factory=lambda: os.getenv("ROADS_FILE", ""))   # "" = bundled OSM roads, "none" = off
+    sim_scale: float = field(default_factory=lambda: _f("SIM_TIME_SCALE", 3.0))   # simulated vehicles move this much faster than real time

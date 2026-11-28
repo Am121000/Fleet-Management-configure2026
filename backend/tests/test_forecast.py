@@ -128,7 +128,7 @@ def test_pairing_and_accuracy_beat_naive_baseline():
 
 
 def test_api_timeline_replay_history_accuracy(tmp_path):
-    s = Settings(source="http", db_path=str(tmp_path / "t.db"), forecast=ForecastConfig(horizon_s=20))
+    s = Settings(source="http", db_path=str(tmp_path / "t.db"), forecast=ForecastConfig(horizon_s=20), roads_file="none")
     with TestClient(create_app(s)) as c:
         events = [{"deviceId": "VH-9", "timestamp": "2026-11-28T10:%02d:%02dZ" % (t // 60, t % 60),
                    "latitude": HOME[0] + t * 1e-5, "longitude": HOME[1], "speed": 40 + (t % 7) * 10,

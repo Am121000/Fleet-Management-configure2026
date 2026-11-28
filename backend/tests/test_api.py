@@ -11,7 +11,7 @@ from app.main import create_app
 
 
 def client(tmp_path):
-    s = Settings(source="http", db_path=str(tmp_path / "t.db"))
+    s = Settings(source="http", db_path=str(tmp_path / "t.db"), roads_file="none")
     return TestClient(create_app(s))
 
 
@@ -44,7 +44,7 @@ def test_websocket_stream(tmp_path):
 
 
 def test_ingest_token(tmp_path):
-    s = Settings(source="http", db_path=str(tmp_path / "t.db"), ingest_token="secret")
+    s = Settings(source="http", db_path=str(tmp_path / "t.db"), ingest_token="secret", roads_file="none")
     with TestClient(create_app(s)) as c:
         assert c.post("/api/ingest", json=ev(0, 40)).status_code == 401
         assert c.post("/api/ingest", json=ev(0, 40), headers={"Authorization": "Bearer secret"}).status_code == 200

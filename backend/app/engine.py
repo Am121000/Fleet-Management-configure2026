@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Tuple
 
 from .config import ForecastConfig, RiskConfig
 from .forecast import FleetForecaster
+from .roads import RoadNetwork
 from .geofence import GeofenceTracker, Zone
 
 
@@ -76,13 +77,16 @@ class VehicleState:
         self.geo_open: Dict[str, dict] = {}      # zone_id -> open violation episode
         self.last_brake_ts = -1e9
         self.zones_inside: List[str] = []
+        self.road: Optional[dict] = None         # road the vehicle is on (name, limit)
+        self.limit: float = 0.0
         self.score = 0.0
         self.explanation: List[dict] = []
 
 
 class FleetEngine:
     def __init__(self, cfg: RiskConfig, zones: List[Zone], fcfg: Optional[ForecastConfig] = None,
-                 stations: Optional[List[dict]] = None):
+                 stations: Optional[List[dict]] = None, roads: Optional[RoadNetwork] = None):
+        self.roads = roads
         self.cfg = cfg
         self.zones = zones
         self.fc = FleetForecaster(fcfg or ForecastConfig(), cfg, stations)
@@ -106,10 +110,10 @@ class FleetEngine:
         if over:
             raw = sum(min(c.overspeed_max_per_episode,
                           c.overspeed_base + c.overspeed_per_excess_kmh * e["peak_excess"]) for e in over)
-            worst = max(e["peak_excess"] for e in over)
+            worst_ep = max(over, key=lambda e: e["peak_excess"])
             add("overspeed", raw, c.overspeed_cap,
                 "%d overspeed episode(s), worst %.0f km/h over the %g km/h limit"
-                % (len(over), worst, c.speed_limit_kmh))
+                % (len(over), worst_ep["peak_excess"], worst_ep.get("limit", c.speed_limit_kmh)))
         geo = [e for e in eps if e["type"] == "geofence"]
         if geo:
             add("geofence", c.geofence_per_episode * len(geo), c.geofence_cap,
@@ -145,22 +149,26 @@ class FleetEngine:
                               "lat": ev["lat"], "lon": ev["lon"]})
 
         # Overspeed (one incident per episode, escalation to critical emits once more)
-        limit = c.speed_limit_kmh
+        road = self.roads.match(ev["lat"], ev["lon"]) if self.roads else None
+        limit = float(road["limit"]) if road else c.speed_limit_kmh      # per-road limit, else the global default
+        vs.road, vs.limit = road, limit
+        crit_excess = min(c.overspeed_critical_excess, 0.6 * limit)       # 30 km/h over, or 60% over a low limit
+        road_name = road["name"] if road and road["name"] else None
         excess = ev["speed"] - limit
         if excess > 0:
             if vs.overspeed is None:
-                crit = excess >= c.overspeed_critical_excess
-                vs.overspeed = {"type": "overspeed", "ts": ts, "peak_excess": excess, "critical": crit}
+                crit = excess >= crit_excess
+                vs.overspeed = {"type": "overspeed", "ts": ts, "peak_excess": excess, "critical": crit, "limit": limit}
                 vs.episodes.append(vs.overspeed)
                 emit("overspeed", "critical" if crit else "warning",
                      "Overspeed: %.0f km/h (limit %g)" % (ev["speed"], limit),
-                     {"speed": ev["speed"], "limit": limit})
+                     {"speed": ev["speed"], "limit": limit, "road": road_name})
             else:
                 vs.overspeed["peak_excess"] = max(vs.overspeed["peak_excess"], excess)
-                if excess >= c.overspeed_critical_excess and not vs.overspeed["critical"]:
+                if excess >= crit_excess and not vs.overspeed["critical"]:
                     vs.overspeed["critical"] = True
                     emit("overspeed", "critical", "Overspeed escalated: %.0f km/h" % ev["speed"],
-                         {"speed": ev["speed"], "limit": limit, "escalation": True})
+                         {"speed": ev["speed"], "limit": limit, "road": road_name, "escalation": True})
         elif vs.overspeed is not None and excess <= -c.hysteresis:
             vs.overspeed = None
 
@@ -234,6 +242,8 @@ class FleetEngine:
             "explanation": vs.explanation, "zonesInside": vs.zones_inside,
             "tempLevel": vs.temp_level, "overspeeding": vs.overspeed is not None,
             "violations": [e["zone_name"] for e in vs.geo_open.values()],
+            "road": vs.road["name"] if vs.road and vs.road["name"] else None,
+            "speedLimit": vs.limit or self.cfg.speed_limit_kmh,
             "forecast": self.fc.predict(
                 vs.device, ev["ts"], vs.score, lambda t: self.score(vs, t),
                 lambda t: sum(1 for e in vs.episodes if t - e["ts"] <= self.cfg.window_s)) if ev else None,

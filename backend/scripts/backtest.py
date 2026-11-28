@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from app.config import ForecastConfig, RiskConfig
 from app.engine import FleetEngine, normalize
 from app.geofence import load_zones
+from app.roads import load_roads
 from app.simulator import build_fleet
 from app.store import accuracy, pair_forecasts, temp_eta_accuracy
 
@@ -22,16 +23,18 @@ ap.add_argument("--minutes", type=float, default=90)
 ap.add_argument("--horizon", type=float, default=600)
 ap.add_argument("--vehicles", type=int, default=12)
 ap.add_argument("--seed", type=int, default=7)
+ap.add_argument("--no-roads", action="store_true", help="use the free random-walk simulator")
 ap.add_argument("--warmup", type=float, default=1800, help="seconds to skip before scoring (window fill)")
 a = ap.parse_args()
 
 rc, fc = RiskConfig(), ForecastConfig(horizon_s=a.horizon)
-eng = FleetEngine(rc, load_zones(""), fc)
-fleet = build_fleet(a.vehicles, a.seed)
+net = None if a.no_roads else load_roads()
+eng = FleetEngine(rc, load_zones(""), fc, roads=net)
+fleet = build_fleet(a.vehicles, a.seed, net)
 rows, last_log, T0 = [], {}, 1_800_000_000.0
 for sec in range(int(a.minutes * 60)):
     for v in fleet:
-        raw = v.step(1.0, 6.0)
+        raw = v.step(1.0, 3.0)
         raw["timestamp"] = T0 + sec
         snap, _ = eng.process(normalize(raw))
         if sec - last_log.get(v.id, -1e9) >= fc.log_every_s:

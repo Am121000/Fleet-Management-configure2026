@@ -16,6 +16,7 @@ harsh-braking detection, and an **explainable 0-100 risk score per vehicle**.
 | Condense **HTTP output -> `/api/ingest`** | Endpoint implemented and tested; **connector not deployed yet** |
 | Condense **Kafka consumer** (`SOURCE=kafka`) | Implemented, **not tested against a live cluster** (no credentials yet) |
 | Condense Simulator / Geofence / Alerts / Split deployment | **Not done** - needs console access (see below) |
+| Simulator drives on real OpenStreetMap roads; engine checks speed against each road's own limit | Done, unit-tested |
 | Forecasting: time-to-overheat, fuel range and refuel planning, 10-min risk forecast | Done, unit-tested and backtested (see below) |
 | Time machine: replay history and compare forecast vs what happened | Done, verified in a browser |
 | Natural-language incident explanations, route deviation, congestion forecast | Not started |
@@ -81,6 +82,24 @@ Docker: `docker build -t fleet-guardian . && docker run -p 8000:8000 -v fg-data:
    output schemas are not documented, so the app does its own geofencing and alerting instead.
    Each deployed component counts toward your services-per-environment allowance.
 
+## Roads and speed limits
+
+The simulator drives vehicles along **real OpenStreetMap roads** (about 6,800 trunk, primary, secondary and tertiary road segments within
+8 km of central Bengaluru, bundled as `backend/app/data/roads.json`). They follow road geometry, slow for turns and junctions, stop at random
+junctions and cruise below the limit unless misbehaving.
+
+The engine matches every GPS point to the nearest road (within 35 m) and checks speed against **that road's limit**, for any data source,
+not just the simulator. Off-road or unmatched points fall back to `SPEED_LIMIT_KMH` (default 80). Incidents and the dashboard show the road
+name and limit ("Over the limit: 62 km/h on Hosur Road (limit 50)"). A driver counts as critical when 30 km/h over, or 60% over a low limit.
+
+Where the data comes from and its limits:
+- Limits come from the OSM `maxspeed` tag where mapped (about 15% of segments); otherwise a class default (trunk 60, primary 50,
+  secondary and tertiary 40, links 30 to 40 km/h). These defaults are estimates, **not legal limits**.
+- Matching is nearest-road, so at junctions or beside parallel roads a point can be attributed to the neighbouring road.
+- Rebuild or change the area: fetch ways from the Overpass API, then `python backend/scripts/build_roads.py raw_overpass.json`.
+  Set `ROADS_FILE=none` to disable road logic, or point it at your own file.
+- Road data (c) OpenStreetMap contributors, licensed under the ODbL.
+
 ## Forecasting and the time machine
 
 All forecasters are **streaming and incremental**: state updates on every event, no batch training, pure Python.
@@ -91,7 +110,8 @@ All forecasters are **streaming and incremental**: state updates on every event,
 | Fuel and refuel | Burn per minute and per km over a rolling 3 min window gives minutes left and range; nearest station from `STATIONS_FILE` (defaults to 5 Bengaluru stations) |
 | Risk in 10 min | Known decay (incidents leaving the 30 min window) plus expected new incidents from exponentially decayed per-signal rates, **shrunk toward the fleet average** (partial pooling, `POOL_STRENGTH`), capped by the same per-signal caps as the live score |
 
-Forecast snapshots are logged every 10 s, so the dashboard's time machine can replay the fleet at any past moment and show
+The dashboard has a **Live** tab (map, vehicles, time machine, incidents) and a **Forecast** tab (urgency-sorted fleet forecast, per-vehicle detail,
+actual-vs-forecast chart, accuracy). Forecast snapshots are logged every 10 s, so the time machine can replay the fleet at any past moment and show
 what we predicted then against what actually happened. `GET /api/accuracy` scores the forecasts live.
 
 **Backtest** (`./run.sh` venv, then `backend/.venv/bin/python backend/scripts/backtest.py --minutes 90`): simulator in fast-forward through
@@ -99,14 +119,14 @@ the real engine, scored after the 30 min warm-up. Three seeds, 20 vehicles, 10 m
 
 | Metric | Forecast | "Assume no change" |
 |---|---|---|
-| Risk, mean absolute error | 4.7 to 5.3 pts | 5.8 to 7.1 pts |
-| Risk, RMSE | 8.7 to 9.0 | 11.4 to 11.9 |
-| Overheat alerts that came true | 85 to 88% | n/a |
-| Overheat ETA timing error | about 2.5 min | n/a |
+| Risk, mean absolute error | 4.8 to 5.2 pts | 5.3 to 6.4 pts |
+| Risk, RMSE | 7.5 to 8.7 | 9.6 to 10.8 |
+| Overheat alerts that came true | 83 to 88% | n/a |
+| Overheat ETA timing error | about 2.2 to 2.8 min | n/a |
 
 Honest caveats: this is **synthetic data** whose incidents are random, so the risk gain mostly comes from modelling decay and
 repeat-incident penalties, and pooling helps because simulated vehicles are statistically identical. A first version without
-pooling was 19 to 31% *worse* than "no change"; the backtest is how we found and fixed that. Real fleets with persistent driver
+pooling was clearly *worse* than "no change" in an earlier backtest; the backtest is how we found and fixed that. Real fleets with persistent driver
 habits should use a lower `POOL_STRENGTH`. Overheat ETAs far in the future are less accurate than near ones. Shorter live runs
 look worse than the backtest because risk is still accumulating from zero.
 

@@ -22,9 +22,11 @@
   .leaflet-tile-pane { filter:grayscale(.75) brightness(1.04) contrast(.92); }
   .leaflet-control-zoom a { border-color:var(--line)!important; color:var(--ink)!important; }
   .veh-wrap, .stn-wrap { background:none; border:none; }
-  .veh { position:relative; width:24px; height:38px; transition:transform .9s linear; filter:drop-shadow(0 1px 2px rgba(0,0,0,.35)); }
-  .veh svg { position:relative; z-index:2; }
-  .veh .halo { position:absolute; inset:-9px -7px; border-radius:50%; border:2px solid transparent; z-index:1; }
+  /* vehicles glide between GPS fixes instead of jumping (disabled while the map zooms) */
+  .leaflet-container:not(.leaflet-zoom-anim) .veh-wrap { transition: transform .95s linear; }
+  .veh { position:relative; width:24px; height:44px; transition:transform .8s ease-out; filter:drop-shadow(0 2px 2.5px rgba(0,0,0,.38)); }
+  .veh svg { position:relative; z-index:2; display:block; }
+  .veh .halo { position:absolute; inset:-8px -8px; border-radius:50%; border:2px solid transparent; z-index:1; }
   .veh.sel .halo { border-color:var(--ink); background:rgba(28,25,23,.06); }
   .veh.crit .halo { border-color:#dc2626; animation:pulse 1.4s ease-out infinite; }
   @keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(220,38,38,.45)} 100%{box-shadow:0 0 0 16px rgba(220,38,38,0)} }
@@ -49,6 +51,7 @@ const levelOf = s => s < 30 ? "low" : s < 60 ? "medium" : s < 80 ? "high" : "cri
 const SIGNALS = { overspeed: "Speeding", geofence: "Zone violations", engine_temp: "Engine heat", harsh_braking: "Hard braking", repeat_incidents: "Repeat incidents" };
 const FILTERS = [["all", "All"], ["geofence", "Zones"], ["overspeed", "Speeding"], ["engine_temp", "Engine"], ["harsh_braking", "Braking"]];
 const INDIGO = "#4f46e5";
+const TONE = { ok: "#16a34a", warn: "#d97706", crit: "#dc2626" };
 
 const ago = (ts, now) => { const s = Math.max(0, Math.round(now / 1000 - ts)); return s < 5 ? "just now" : s < 60 ? s + "s ago" : s < 3600 ? Math.floor(s / 60) + " min ago" : Math.floor(s / 3600) + " h ago"; };
 const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -56,8 +59,11 @@ const mins = s => s == null ? "" : s < 60 ? "under a minute" : "about " + Math.r
 
 function say(i) {
   const d = i.detail || {};
+  const road = d.road ? " on " + d.road : "";
   switch (i.type) {
-    case "overspeed": return d.escalation || i.severity === "critical" ? `Dangerously fast: ${Math.round(d.speed)} km/h (limit ${Math.round(d.limit)})` : `Over the limit: ${Math.round(d.speed)} km/h (limit ${Math.round(d.limit)})`;
+    case "overspeed": return d.escalation || i.severity === "critical"
+      ? `Dangerously fast: ${Math.round(d.speed)} km/h${road} (limit ${Math.round(d.limit)})`
+      : `Over the limit: ${Math.round(d.speed)} km/h${road} (limit ${Math.round(d.limit)})`;
     case "engine_temp": return i.severity === "critical" ? `Engine overheating at ${Math.round(d.temp)} °C` : `Engine running hot at ${Math.round(d.temp)} °C`;
     case "harsh_braking": return `Hard braking: ${Math.round(d.from)} to ${Math.round(d.to)} km/h`;
     case "geofence": return d.kind === "restricted" ? `Entered restricted area: ${d.zone}` : `Left the operating area`;
@@ -73,18 +79,26 @@ function status(v) {
   if (v.speed < 1) return { text: "Stopped", tone: "ok" };
   return { text: "Driving normally", tone: "ok" };
 }
-const TONE = { ok: "#16a34a", warn: "#d97706", crit: "#dc2626" };
 
-// What is about to happen, from the forecasts. Sorted by urgency.
-function upcoming(vehicles, horizonMin) {
+// Urgency used to sort the forecast table (lower = sooner / worse).
+function urgency(v) {
+  const f = v.forecast; if (!f) return 99;
+  if (f.temp && f.temp.state === "critical") return 0;
+  if (f.fuel && f.fuel.urgency === "now") return 1;
+  if (f.temp && f.temp.state === "overheating_soon") return 2 + f.temp.etaCritical_s / 1000;
+  if (f.fuel && f.fuel.urgency === "soon") return 3;
+  if (f.risk && f.risk.trend === "rising") return 4 - (f.risk.risk_pred - f.risk.risk_now) / 100;
+  return 10 - (f.risk ? f.risk.risk_pred : 0) / 100;
+}
+function comingUp(vehicles, horizonMin) {
   const out = [];
   Object.values(vehicles).forEach(v => {
     const f = v.forecast; if (!f) return;
-    if (f.temp && f.temp.state === "critical") out.push({ u: 0, v, kind: "Engine", text: `is overheating (${Math.round(f.temp.level)} °C)`, tone: "crit" });
-    else if (f.temp && f.temp.state === "overheating_soon") out.push({ u: 2 + f.temp.etaCritical_s / 1000, v, kind: "Engine", text: `will reach ${f.temp.threshold} °C in ${mins(f.temp.etaCritical_s)}`, tone: f.temp.etaCritical_s < 180 ? "crit" : "warn" });
-    if (f.fuel && f.fuel.urgency !== "ok") out.push({ u: f.fuel.urgency === "now" ? 1 : 3, v, kind: "Fuel", tone: f.fuel.urgency === "now" ? "crit" : "warn",
+    if (f.temp && f.temp.state === "critical") out.push({ u: 0, v, text: `is overheating (${Math.round(f.temp.level)} °C)`, tone: "crit" });
+    else if (f.temp && f.temp.state === "overheating_soon") out.push({ u: 2 + f.temp.etaCritical_s / 1000, v, text: `will reach ${f.temp.threshold} °C in ${mins(f.temp.etaCritical_s)}`, tone: f.temp.etaCritical_s < 180 ? "crit" : "warn" });
+    if (f.fuel && f.fuel.urgency !== "ok") out.push({ u: f.fuel.urgency === "now" ? 1 : 3, v, tone: f.fuel.urgency === "now" ? "crit" : "warn",
       text: `needs fuel${f.fuel.range_km != null ? " · " + Math.round(f.fuel.range_km) + " km left" : ""}${f.fuel.station ? " · " + f.fuel.station + " " + f.fuel.station_km + " km away" : ""}` });
-    if (f.risk && f.risk.trend === "rising") out.push({ u: 4 - (f.risk.risk_pred - f.risk.risk_now) / 100, v, kind: "Risk", tone: "warn", text: `risk rising ${Math.round(f.risk.risk_now)} → ${Math.round(f.risk.risk_pred)} in ${horizonMin} min` });
+    if (f.risk && f.risk.trend === "rising") out.push({ u: 4 - (f.risk.risk_pred - f.risk.risk_now) / 100, v, tone: "warn", text: `risk rising ${Math.round(f.risk.risk_now)} → ${Math.round(f.risk.risk_pred)} in ${horizonMin} min` });
   });
   return out.sort((a, b) => a.u - b.u);
 }
@@ -118,12 +132,21 @@ function useFleet() {
   return { vehicles, incidents, summary, live };
 }
 
-const carSvg = c => `<svg viewBox="0 0 24 38" width="24" height="38"><rect class="body" x="3" y="2" width="18" height="34" rx="7" fill="${c}" stroke="#fff" stroke-width="1.6"/><rect x="6" y="9" width="12" height="8" rx="2.5" fill="rgba(255,255,255,.88)"/><rect x="7" y="25" width="10" height="6" rx="2" fill="rgba(255,255,255,.6)"/><circle cx="7" cy="4.5" r="1.4" fill="#fff"/><circle cx="17" cy="4.5" r="1.4" fill="#fff"/></svg>`;
+// Top-down car: tapered body, tinted glass, roof, mirrors, head and tail lights. Points north; the map rotates it.
+const carSvg = c => `<svg viewBox="0 0 24 44" width="24" height="44" xmlns="http://www.w3.org/2000/svg">
+<ellipse cx="3" cy="15.5" rx="2.1" ry="1.7" fill="${c}" stroke="#fff" stroke-width="1"/><ellipse cx="21" cy="15.5" rx="2.1" ry="1.7" fill="${c}" stroke="#fff" stroke-width="1"/>
+<path class="body" d="M12 1.2C16.6 1.2 19.6 3.6 20.3 9.4L20.9 33.5C21 39.3 17.4 42.8 12 42.8C6.6 42.8 3 39.3 3.1 33.5L3.7 9.4C4.4 3.6 7.4 1.2 12 1.2Z" fill="${c}" stroke="#fff" stroke-width="1.5"/>
+<path d="M6.4 12.2C8.6 10.6 15.4 10.6 17.6 12.2L16.6 17.6H7.4Z" fill="#1e293b" opacity=".92"/>
+<path d="M6.2 29.2H17.8L18.6 34C16.6 35.8 7.4 35.8 5.4 34Z" fill="#1e293b" opacity=".88"/>
+<rect x="7.2" y="18.6" width="9.6" height="9.4" rx="2.6" fill="#fff" opacity=".22"/>
+<rect x="5.6" y="3.1" width="3.6" height="1.5" rx=".7" fill="#fef9c3"/><rect x="14.8" y="3.1" width="3.6" height="1.5" rx=".7" fill="#fef9c3"/>
+<rect x="5.4" y="39.6" width="3.8" height="1.4" rx=".7" fill="#ef4444"/><rect x="14.8" y="39.6" width="3.8" height="1.4" rx=".7" fill="#ef4444"/>
+</svg>`;
 const pumpSvg = `<svg viewBox="0 0 20 20" width="20" height="20"><rect x="1" y="1" width="18" height="18" rx="5" fill="#fff" stroke="#a8a29e"/><path d="M6 14V6.5a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1V14M5.2 14h7.1M11.5 8.5l2 1.2v3.3" fill="none" stroke="#57534e" stroke-width="1.3" stroke-linecap="round"/></svg>`;
 const bearing = (a, b) => { const r = Math.PI / 180, dl = (b[1] - a[1]) * r * Math.cos(a[0] * r), dp = (b[0] - a[0]) * r; return (Math.atan2(dl, dp) / r + 360) % 360; };
 
 function FleetMap({ vehicles, zones, stations, selected, onSelect, trail }) {
-  const ref = useRef(null), map = useRef(null), markers = useRef({}), last = useRef({}), heading = useRef({}), trailLine = useRef(null), fitted = useRef(false), stn = useRef(false);
+  const ref = useRef(null), map = useRef(null), markers = useRef({}), last = useRef({}), angle = useRef({}), trailLine = useRef(null), fitted = useRef(false), stn = useRef(false);
   useEffect(() => {
     map.current = L.map(ref.current, { zoomControl: true }).setView([12.9716, 77.5946], 12);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map.current);
@@ -148,22 +171,26 @@ function FleetMap({ vehicles, zones, stations, selected, onSelect, trail }) {
       const pos = [v.lat, v.lon], lv = LEVELS[v.riskLevel] || LEVELS.low;
       let m = markers.current[v.deviceId];
       if (!m) {
-        m = L.marker(pos, { icon: L.divIcon({ className: "veh-wrap", html: `<div class="veh"><div class="halo"></div>${carSvg(lv.color)}</div>`, iconSize: [24, 38], iconAnchor: [12, 19] }) }).addTo(map.current);
+        m = L.marker(pos, { icon: L.divIcon({ className: "veh-wrap", html: `<div class="veh"><div class="halo"></div>${carSvg(lv.color)}</div>`, iconSize: [24, 44], iconAnchor: [12, 22] }) }).addTo(map.current);
         m.on("click", () => onSelect(v.deviceId));
-        m.bindTooltip("", { direction: "top", offset: [0, -16] });
+        m.bindTooltip("", { direction: "top", offset: [0, -20] });
         markers.current[v.deviceId] = m;
       }
       const prev = last.current[v.deviceId];
-      if (prev && (Math.abs(prev[0] - pos[0]) + Math.abs(prev[1] - pos[1])) > 0.00002) heading.current[v.deviceId] = bearing(prev, pos);
+      if (prev && (Math.abs(prev[0] - pos[0]) + Math.abs(prev[1] - pos[1])) > 0.00002) {
+        const target = bearing(prev, pos), cur = angle.current[v.deviceId];
+        // unwrap so a 350 -> 10 degree turn rotates 20 degrees, not 340
+        angle.current[v.deviceId] = cur == null ? target : cur + ((target - cur + 540) % 360 - 180);
+      }
       last.current[v.deviceId] = pos;
       m.setLatLng(pos);
-      m.setTooltipContent(`<b>${v.deviceId}</b> · ${Math.round(v.speed)} km/h · ${lv.label}`);
+      m.setTooltipContent(`<b>${v.deviceId}</b> · ${Math.round(v.speed)} km/h${v.speedLimit ? " (limit " + Math.round(v.speedLimit) + ")" : ""} · ${lv.label}`);
       const el = m.getElement() && m.getElement().querySelector(".veh");
       if (el) {
-        el.style.transform = `rotate(${heading.current[v.deviceId] || 0}deg)`;
+        el.style.transform = `rotate(${angle.current[v.deviceId] || 0}deg)`;
         el.classList.toggle("sel", v.deviceId === selected);
         el.classList.toggle("crit", v.riskLevel === "critical" || v.riskLevel === "high");
-        el.querySelector(".body").setAttribute("fill", lv.color);
+        el.querySelectorAll(".body, ellipse").forEach(n => n.setAttribute("fill", lv.color));
       }
     });
     if (!fitted.current && Object.keys(markers.current).length > 3) {
@@ -189,53 +216,23 @@ function Pill({ level, score }) {
   return <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap" style={{ background: l.soft, color: l.color }}>
     <span className="w-1.5 h-1.5 rounded-full" style={{ background: l.color }}></span>{l.label}{score != null && <span className="opacity-70">· {Math.round(score)}</span>}</span>;
 }
-function Trend({ now, pred, title }) {
-  if (pred == null) return null;
-  const d = pred - now, up = d >= 8, down = d <= -8;
-  return <span title={title} className="text-xs tabular-nums whitespace-nowrap" style={{ color: up ? "#dc2626" : down ? "#16a34a" : "#a8a29e" }}>{up ? "↗" : down ? "↘" : "→"} {Math.round(pred)}</span>;
-}
-function Meter({ label, value, unit, max, marks, color }) {
+function Meter({ label, value, unit, max, marks, color, note }) {
   const pct = Math.min(100, ((value || 0) / max) * 100);
   return (<div>
     <div className="flex justify-between text-[13px]"><span className="muted">{label}</span><span className="font-medium tabular-nums">{value == null ? "–" : Math.round(value)} {unit}</span></div>
     <div className="relative h-1.5 rounded-full bg-stone-100 mt-2"><div className="h-1.5 rounded-full" style={{ width: pct + "%", background: color }}></div>
-      {marks.map(m => <div key={m} className="absolute -top-1 w-px h-3.5 bg-stone-400" style={{ left: Math.min(100, m / max * 100) + "%" }}></div>)}</div></div>);
+      {marks.map(m => <div key={m} className="absolute -top-1 w-px h-3.5 bg-stone-500" style={{ left: Math.min(100, m / max * 100) + "%" }}></div>)}</div>
+    {note && <div className="text-xs muted mt-1.5">{note}</div>}</div>);
 }
 
-function RiskChart({ hist, cursor }) {
-  const W = 320, H = 96, P = 6;
-  const s = hist && hist.series ? hist.series : [];
-  if (s.length < 4) return <div className="text-xs muted">Collecting history for the forecast chart…</div>;
-  const t0 = s[0].ts, t1 = s[s.length - 1].ts || t0 + 1;
-  const x = t => P + (t - t0) / Math.max(1, t1 - t0) * (W - 2 * P);
-  const y = v => H - P - Math.max(0, Math.min(100, v)) / 100 * (H - 2 * P);
-  const line = (key) => s.filter(r => r[key] != null).map(r => x(r.ts).toFixed(1) + "," + y(r[key]).toFixed(1)).join(" ");
-  return (<div>
-    <svg viewBox={`0 0 ${W} ${H}`} className="w-full">
-      {[30, 60, 80].map(g => <line key={g} x1={P} x2={W - P} y1={y(g)} y2={y(g)} stroke="#f5f5f4" />)}
-      <polyline points={line("predicted_for_now")} fill="none" stroke={INDIGO} strokeWidth="1.8" strokeDasharray="4 3" />
-      <polyline points={line("risk")} fill="none" stroke="#1c1917" strokeWidth="1.8" />
-      {cursor && cursor >= t0 && cursor <= t1 && <line x1={x(cursor)} x2={x(cursor)} y1={P} y2={H - P} stroke={INDIGO} strokeWidth="1" />}
-    </svg>
-    <div className="flex items-center gap-4 text-[11px] muted mt-1">
-      <span className="flex items-center gap-1.5"><span className="inline-block w-4 h-0.5 bg-stone-900"></span>Actual</span>
-      <span className="flex items-center gap-1.5"><span className="inline-block w-4 border-t-2 border-dashed" style={{ borderColor: INDIGO }}></span>Forecast made {Math.round(hist.horizon_s / 60 * 10) / 10} min earlier</span>
-      {hist.mae_model != null && <span className="ml-auto">avg. error ±{hist.mae_model}</span>}</div></div>);
-}
-
-function Detail({ v, detail, hist, limits, onBack, now, replayTs, horizonMin }) {
+/* ---------------------------------------------------------------- live tab ---- */
+function Detail({ v, detail, limits, onBack, now }) {
   const st = status(v), lim = limits || { speed: 80, tempWarn: 100, tempCritical: 110 };
-  const f = v.forecast, replay = !!v.replay;
-  const speedColor = v.speed > lim.speed ? "#dc2626" : "#16a34a";
+  const replay = !!v.replay, limit = v.speedLimit || lim.speed;
+  const speedColor = v.speed > limit ? "#dc2626" : "#16a34a";
   const tempColor = v.engineTemperature >= lim.tempCritical ? "#dc2626" : v.engineTemperature >= lim.tempWarn ? "#d97706" : "#16a34a";
   const total = (v.explanation || []).reduce((a, p) => a + p.points, 0) || 1;
-  // replay: what did we predict at that moment, and what actually happened later?
-  let cmp = null;
-  if (replay && v.logged && hist && hist.series) {
-    const target = v.logged.ts + hist.horizon_s;
-    const later = hist.series.filter(r => Math.abs(r.ts - target) <= 8)[0];
-    cmp = { pred: v.logged.risk_pred, now: v.logged.risk, actual: later ? later.risk : null };
-  }
+  const roadNote = v.road ? `${v.road} · limit ${Math.round(limit)} km/h` : `Speed limit ${Math.round(limit)} km/h`;
   return (<div className="p-5 space-y-5">
     <button onClick={onBack} className="text-[13px] muted hover:text-stone-900">← All vehicles</button>
     <div className="flex items-start justify-between">
@@ -244,35 +241,10 @@ function Detail({ v, detail, hist, limits, onBack, now, replayTs, horizonMin }) 
       <div className="text-right"><div className="text-3xl font-semibold tabular-nums" style={{ color: (LEVELS[v.riskLevel] || LEVELS.low).color }}>{Math.round(v.riskScore)}</div><div className="text-xs muted">risk score / 100</div></div>
     </div>
     <div className="space-y-4">
-      <Meter label="Speed" value={v.speed} unit="km/h" max={140} marks={[lim.speed]} color={speedColor} />
+      <Meter label="Speed" value={v.speed} unit="km/h" max={140} marks={[limit]} color={speedColor} note={replay ? null : roadNote} />
       <Meter label="Engine temperature" value={v.engineTemperature} unit="°C" max={130} marks={[lim.tempWarn, lim.tempCritical]} color={tempColor} />
       <Meter label="Fuel" value={v.fuelLevel} unit="%" max={100} marks={[]} color="#a8a29e" />
     </div>
-
-    {f && <div>
-      <div className="text-[13px] font-medium mb-2 flex items-center gap-2">Forecast <span className="text-[10px] px-1.5 py-0.5 rounded-full" style={{ background: "#eef2ff", color: INDIGO }}>updates live</span></div>
-      <div className="space-y-3 text-[13px]">
-        <div><div className="flex justify-between"><span className="muted">Risk in {horizonMin} min</span>
-          <span className="font-medium tabular-nums">{Math.round(f.risk.risk_now)} → <span style={{ color: LEVELS[levelOf(f.risk.risk_pred)].color }}>{Math.round(f.risk.risk_pred)}</span> {f.risk.trend === "rising" ? "↗" : f.risk.trend === "falling" ? "↘" : "→"}</span></div>
-          {f.risk.drivers.length > 0 && <ul className="text-xs muted mt-1 space-y-0.5">{f.risk.drivers.map(d => <li key={d}>· {d}</li>)}</ul>}</div>
-        <div><div className="muted">Engine</div>
-          <div className="font-medium" style={{ color: f.temp.state === "overheating_soon" || f.temp.state === "critical" ? "#dc2626" : f.temp.state === "warming" ? "#d97706" : "var(--ink)" }}>{f.temp.message}</div>
-          {f.temp.temp_in_5min != null && f.temp.state !== "stable" && f.temp.state !== "learning" && <div className="text-xs muted">Expected in 5 min: {Math.round(f.temp.temp_in_5min)} °C</div>}</div>
-        {f.fuel && <div><div className="muted">Fuel</div>
-          <div className="font-medium" style={{ color: f.fuel.urgency === "now" ? "#dc2626" : f.fuel.urgency === "soon" ? "#d97706" : "var(--ink)" }}>{f.fuel.message}</div>
-          <div className="text-xs muted">{f.fuel.burn_pct_per_min != null ? "Using " + f.fuel.burn_pct_per_min + " % per min" : "Measuring fuel use…"}{f.fuel.range_km != null ? " · range " + Math.round(f.fuel.range_km) + " km" : ""}{f.fuel.station && f.fuel.urgency === "ok" ? " · nearest station " + f.fuel.station_km + " km" : ""}</div></div>}
-      </div></div>}
-
-    {replay && cmp && <div className="rounded-xl p-3 text-[13px]" style={{ background: "#eef2ff" }}>
-      <div className="font-medium" style={{ color: INDIGO }}>What we predicted at this moment</div>
-      <div className="mt-1">Risk was {Math.round(cmp.now)}. We forecast <b>{Math.round(cmp.pred)}</b> in {horizonMin} min.</div>
-      <div className="muted">{cmp.actual != null ? "What actually happened: " + Math.round(cmp.actual) + "." : "That moment hasn't been reached in the replay data yet."}</div></div>}
-
-    <div>
-      <div className="text-[13px] font-medium mb-2">Risk: actual vs forecast</div>
-      <RiskChart hist={hist} cursor={replayTs} />
-    </div>
-
     {!replay && <div>
       <div className="text-[13px] font-medium mb-2">Why this score</div>
       {v.explanation.length === 0 ? <div className="text-sm muted">Nothing is raising this vehicle's risk right now.</div> :
@@ -288,7 +260,7 @@ function Detail({ v, detail, hist, limits, onBack, now, replayTs, horizonMin }) 
   </div>);
 }
 
-function TimeMachine({ tl, replayTs, setReplayTs, playing, setPlaying, acc, horizonMin }) {
+function TimeMachine({ tl, replayTs, setReplayTs, playing, setPlaying }) {
   if (!tl || tl.start == null || tl.end - tl.start < 15) return <div className="px-4 py-3 text-xs muted">Time machine unlocks after a few seconds of data…</div>;
   const val = replayTs == null ? tl.end : replayTs;
   const onChange = e => { const v = +e.target.value; setPlaying(false); setReplayTs(v >= tl.end - 2 ? null : v); };
@@ -300,14 +272,132 @@ function TimeMachine({ tl, replayTs, setReplayTs, playing, setPlaying, acc, hori
       <input type="range" className={"w-full " + (replayTs != null ? "rp" : "")} min={tl.start} max={tl.end} step={1} value={val} onChange={onChange} />
       <div className="flex justify-between text-[11px] muted mt-1.5"><span>{clock(tl.start)}</span>
         <span style={{ color: replayTs != null ? INDIGO : undefined, fontWeight: replayTs != null ? 600 : 400 }}>{replayTs != null ? "Replay · " : ""}{back}</span><span>now</span></div></div>
-    <div className="hidden md:block text-right text-[11px] muted w-52 leading-snug">
-      {acc && acc.n >= 10 ? <span>{horizonMin}-min risk forecast error <b className="text-stone-800">±{acc.mae_model}</b> pts<br />vs ±{acc.mae_naive} if assuming no change{acc.overheat && acc.overheat.n >= 5 && acc.overheat.hit_rate != null ? <><br />Overheat alerts that came true: <b className="text-stone-800">{Math.round(acc.overheat.hit_rate * 100)}%</b></> : null}</span> : "Scoring forecasts as data arrives…"}</div>
     {replayTs != null && <button onClick={() => { setReplayTs(null); setPlaying(false); }} className="px-3 py-1.5 rounded-full text-xs bg-stone-100 hover:bg-stone-200">Back to live</button>}
   </div>);
 }
 
+/* ------------------------------------------------------------ forecast tab ---- */
+function RiskChart({ hist, cursor }) {
+  const W = 360, H = 110, P = 6;
+  const s = hist && hist.series ? hist.series : [];
+  if (s.length < 4) return <div className="text-xs muted py-6 text-center">Collecting history for the chart…</div>;
+  const t0 = s[0].ts, t1 = s[s.length - 1].ts || t0 + 1;
+  const x = t => P + (t - t0) / Math.max(1, t1 - t0) * (W - 2 * P);
+  const y = v => H - P - Math.max(0, Math.min(100, v)) / 100 * (H - 2 * P);
+  const line = key => s.filter(r => r[key] != null).map(r => x(r.ts).toFixed(1) + "," + y(r[key]).toFixed(1)).join(" ");
+  return (<div>
+    <svg viewBox={`0 0 ${W} ${H}`} className="w-full">
+      {[30, 60, 80].map(g => <line key={g} x1={P} x2={W - P} y1={y(g)} y2={y(g)} stroke="#f5f5f4" />)}
+      <polyline points={line("predicted_for_now")} fill="none" stroke={INDIGO} strokeWidth="1.8" strokeDasharray="4 3" />
+      <polyline points={line("risk")} fill="none" stroke="#1c1917" strokeWidth="1.8" />
+      {cursor && cursor >= t0 && cursor <= t1 && <line x1={x(cursor)} x2={x(cursor)} y1={P} y2={H - P} stroke={INDIGO} strokeWidth="1" />}
+    </svg>
+    <div className="flex items-center gap-4 text-[11px] muted mt-1">
+      <span className="flex items-center gap-1.5"><span className="inline-block w-4 h-0.5 bg-stone-900"></span>Actual</span>
+      <span className="flex items-center gap-1.5"><span className="inline-block w-4 border-t-2 border-dashed" style={{ borderColor: INDIGO }}></span>Forecast made {Math.round(hist.horizon_s / 6) / 10} min earlier</span>
+      {hist.mae_model != null && <span className="ml-auto">avg. error ±{hist.mae_model}</span>}</div></div>);
+}
+
+function engineCell(f) {
+  const t = f && f.temp; if (!t) return { text: "–", tone: "ok" };
+  if (t.state === "critical") return { text: "Overheating · " + Math.round(t.level) + " °C", tone: "crit" };
+  if (t.state === "overheating_soon") return { text: Math.round(t.threshold) + " °C in " + mins(t.etaCritical_s), tone: t.etaCritical_s < 180 ? "crit" : "warn" };
+  if (t.state === "warming") return { text: "Warming · +" + t.rate_c_per_min + " °C/min", tone: "warn" };
+  if (t.state === "cooling") return { text: "Cooling down", tone: "ok" };
+  if (t.state === "learning") return { text: "Measuring…", tone: "ok" };
+  return { text: Math.round(t.level) + " °C · stable", tone: "ok" };
+}
+function fuelCell(f) {
+  const u = f && f.fuel; if (!u) return { text: "–", tone: "ok" };
+  const base = Math.round(u.fuel_pct) + "%" + (u.range_km != null ? " · " + Math.round(u.range_km) + " km" : "");
+  if (u.urgency === "ok") return { text: base, tone: "ok" };
+  return { text: base + (u.station ? " · " + u.station.replace(/ Fuel.*/, "") + " " + u.station_km + " km" : ""), tone: u.urgency === "now" ? "crit" : "warn" };
+}
+
+function ForecastTab({ vehicles, acc, hist, sel, setSelected, horizonMin, replayTs, replay, summary }) {
+  const rows = useMemo(() => Object.values(vehicles).filter(v => v.forecast).sort((a, b) => urgency(a) - urgency(b)), [vehicles]);
+  const soon = useMemo(() => comingUp(vehicles, horizonMin), [vehicles, horizonMin]);
+  const count = fn => rows.filter(fn).length;
+  const nHot = count(v => v.forecast.temp.state === "overheating_soon" || v.forecast.temp.state === "critical");
+  const nFuel = count(v => v.forecast.fuel && v.forecast.fuel.urgency !== "ok");
+  const nRise = count(v => v.forecast.risk.trend === "rising");
+  const v = sel ? vehicles[sel] : null, f = v && v.forecast;
+  const rp = replayTs != null && replay ? replay.vehicles.find(x => x.deviceId === sel) : null;
+  let cmp = null;
+  if (rp && rp.logged && hist && hist.series) {
+    const later = hist.series.filter(r => Math.abs(r.ts - (rp.logged.ts + hist.horizon_s)) <= 8)[0];
+    cmp = { now: rp.logged.risk, pred: rp.logged.risk_pred, actual: later ? later.risk : null, ts: rp.logged.ts };
+  }
+  const arrow = t => t === "rising" ? "↗" : t === "falling" ? "↘" : "→";
+  return (<div className="space-y-5">
+    <section className="panel grid grid-cols-2 md:grid-cols-4 divide-x divide-stone-200">
+      <Stat label="Overheating soon" value={nHot} hint={"engines trending toward " + (summary && summary.limits ? summary.limits.tempCritical : 110) + " °C"} color={nHot ? "#dc2626" : null} />
+      <Stat label="Need fuel" value={nFuel} hint="below 25% or under 15 min left" color={nFuel ? "#d97706" : null} />
+      <Stat label="Risk rising" value={nRise} hint={"expected to worsen in " + horizonMin + " min"} color={nRise ? "#d97706" : null} />
+      <Stat label="Forecast error" value={acc && acc.n >= 10 ? "±" + acc.mae_model : "–"} hint={acc && acc.n >= 10 ? "pts vs ±" + acc.mae_naive + " if assuming no change" : "scoring as data arrives"} />
+    </section>
+
+    <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+      <div className="panel lg:col-span-2 p-5">
+        <div className="text-[13px] font-medium">Fleet forecast</div>
+        <div className="text-xs muted mb-3">Most urgent first. Select a vehicle for details.</div>
+        <div className="hidden md:grid grid-cols-[1.1fr_1.3fr_1.6fr_1.8fr] gap-3 text-[11px] uppercase tracking-wide muted pb-2 border-b border-stone-100">
+          <span>Vehicle</span><span>Risk in {horizonMin} min</span><span>Engine</span><span>Fuel</span></div>
+        <div className="divide-y divide-stone-100">
+          {rows.map(r => { const e = engineCell(r.forecast), u = fuelCell(r.forecast), rk = r.forecast.risk; return (
+            <div key={r.deviceId} onClick={() => setSelected(r.deviceId)} className={"grid grid-cols-2 md:grid-cols-[1.1fr_1.3fr_1.6fr_1.8fr] gap-x-3 gap-y-1 py-3 px-2 -mx-2 rounded-lg cursor-pointer hover:bg-stone-50 text-[13px] " + (r.deviceId === sel ? "bg-stone-50" : "")}>
+              <div className="font-medium">{r.deviceId}</div>
+              <div className="tabular-nums"><span className="muted">{Math.round(rk.risk_now)}</span> → <b style={{ color: LEVELS[levelOf(rk.risk_pred)].color }}>{Math.round(rk.risk_pred)}</b> <span style={{ color: rk.trend === "rising" ? "#dc2626" : rk.trend === "falling" ? "#16a34a" : "#a8a29e" }}>{arrow(rk.trend)}</span></div>
+              <div style={{ color: e.tone === "ok" ? "var(--ink)" : TONE[e.tone] }}>{e.text}</div>
+              <div style={{ color: u.tone === "ok" ? "var(--ink)" : TONE[u.tone] }}>{u.text}</div></div>); })}
+          {rows.length === 0 && <div className="text-sm muted py-6 text-center">Waiting for vehicles…</div>}
+        </div>
+      </div>
+
+      <div className="panel p-5 space-y-5">
+        {!v || !f ? <div className="text-sm muted">Select a vehicle to see its forecast.</div> : <>
+          <div className="flex items-start justify-between"><div><div className="text-xl font-semibold">{v.deviceId}</div>
+            <div className="text-xs muted mt-1">{v.road ? "On " + v.road : "Forecast details"}</div></div><Pill level={v.riskLevel} score={v.riskScore} /></div>
+          <div><div className="text-[13px] flex justify-between"><span className="muted">Risk in {horizonMin} min</span>
+            <span className="font-medium tabular-nums">{Math.round(f.risk.risk_now)} → <span style={{ color: LEVELS[levelOf(f.risk.risk_pred)].color }}>{Math.round(f.risk.risk_pred)}</span> {arrow(f.risk.trend)}</span></div>
+            {f.risk.drivers.length > 0 ? <ul className="text-xs muted mt-1.5 space-y-0.5">{f.risk.drivers.map(d => <li key={d}>· {d}</li>)}</ul> : <div className="text-xs muted mt-1.5">No change expected.</div>}</div>
+          <div><div className="text-[13px] muted">Engine</div>
+            <div className="text-[13px] font-medium" style={{ color: f.temp.state === "overheating_soon" || f.temp.state === "critical" ? "#dc2626" : f.temp.state === "warming" ? "#d97706" : "var(--ink)" }}>{f.temp.message}</div>
+            {f.temp.temp_in_5min != null && ["overheating_soon", "warming", "critical", "cooling"].includes(f.temp.state) && <div className="text-xs muted">Expected in 5 min: {Math.round(f.temp.temp_in_5min)} °C</div>}</div>
+          {f.fuel && <div><div className="text-[13px] muted">Fuel</div>
+            <div className="text-[13px] font-medium" style={{ color: f.fuel.urgency === "now" ? "#dc2626" : f.fuel.urgency === "soon" ? "#d97706" : "var(--ink)" }}>{f.fuel.message}</div>
+            <div className="text-xs muted">{f.fuel.burn_pct_per_min != null ? "Using " + f.fuel.burn_pct_per_min + " % per min" : "Measuring fuel use…"}{f.fuel.range_km != null ? " · range " + Math.round(f.fuel.range_km) + " km" : ""}</div></div>}
+          {cmp && <div className="rounded-xl p-3 text-[13px]" style={{ background: "#eef2ff" }}>
+            <div className="font-medium" style={{ color: INDIGO }}>Replay: what we predicted at {clock(cmp.ts)}</div>
+            <div className="mt-1">Risk was {Math.round(cmp.now)}. We forecast <b>{Math.round(cmp.pred)}</b> in {horizonMin} min.</div>
+            <div className="muted">{cmp.actual != null ? "What actually happened: " + Math.round(cmp.actual) + "." : "That moment hasn't been reached in the data yet."}</div></div>}
+          <div><div className="text-[13px] font-medium mb-2">Risk: actual vs forecast</div><RiskChart hist={hist} cursor={replayTs} /></div>
+        </>}
+      </div>
+    </section>
+
+    <section className="panel p-5">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div><div className="text-[13px] font-medium">Coming up</div><div className="text-xs muted mb-2">Predicted for the next {horizonMin} min</div>
+          {soon.length === 0 ? <div className="text-sm muted">Nothing is predicted to go wrong. All clear.</div> :
+            <div className="space-y-1">{soon.slice(0, 6).map((s, i) => (
+              <div key={s.v.deviceId + i} onClick={() => setSelected(s.v.deviceId)} className="flex items-start gap-2.5 py-1 cursor-pointer hover:opacity-80">
+                <span className="mt-1.5 w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: TONE[s.tone] }}></span>
+                <div className="text-[13px]"><span className="font-medium">{s.v.deviceId}</span> <span className="text-stone-600">{s.text}</span></div></div>))}</div>}</div>
+        <div className="text-xs muted max-w-sm leading-relaxed">
+          <div className="text-[13px] font-medium text-stone-900 mb-1">How it works</div>
+          Forecasts update on every incoming event, with no batch training. Engine temperature uses a rolling trend, fuel uses the measured burn rate, and risk combines known decay with expected new incidents.
+          {acc && acc.overheat && acc.overheat.n >= 5 && acc.overheat.hit_rate != null && <div className="mt-2 text-stone-700">Overheat alerts that came true so far: <b>{Math.round(acc.overheat.hit_rate * 100)}%</b>. Risk error is ±{acc.mae_model} pts against ±{acc.mae_naive} for "no change".</div>}
+        </div>
+      </div>
+    </section>
+  </div>);
+}
+
+/* ---------------------------------------------------------------------- app ---- */
 function App() {
   const { vehicles: liveVehicles, incidents: liveIncidents, summary, live } = useFleet();
+  const [tab, setTab] = useState("live");
   const [zones, setZones] = useState([]);
   const [stations, setStations] = useState([]);
   const [selected, setSelected] = useState(null);
@@ -326,8 +416,14 @@ function App() {
     const tick = () => { setNow(Date.now()); fetch("/api/timeline").then(r => r.json()).then(setTl).catch(() => {}); fetch("/api/accuracy").then(r => r.json()).then(setAcc).catch(() => {}); };
     tick(); const t = setInterval(tick, 5000); return () => clearInterval(t);
   }, []);
+
+  const horizonMin = tl ? Math.round(tl.horizon_s / 6) / 10 : 10;
+  const topUrgent = useMemo(() => { const r = Object.values(liveVehicles).filter(v => v.forecast).sort((a, b) => urgency(a) - urgency(b)); return r.length ? r[0].deviceId : null; }, [liveVehicles]);
+  const fcSel = selected || topUrgent;                       // the forecast tab always shows a vehicle
+
   useEffect(() => { if (!selected) return setDetail(null); fetch("/api/vehicles/" + selected).then(r => r.json()).then(setDetail).catch(() => {}); }, [selected, liveVehicles[selected] && Math.floor(liveVehicles[selected].ts / 5)]);
-  useEffect(() => { if (!selected) return setHist(null); const go = () => fetch("/api/vehicles/" + selected + "/history?minutes=30").then(r => r.json()).then(setHist).catch(() => {}); go(); const t = setInterval(go, 10000); return () => clearInterval(t); }, [selected]);
+  const histId = tab === "forecast" ? fcSel : null;
+  useEffect(() => { if (!histId) return setHist(null); const go = () => fetch("/api/vehicles/" + histId + "/history?minutes=30").then(r => r.json()).then(setHist).catch(() => {}); go(); const t = setInterval(go, 10000); return () => clearInterval(t); }, [histId]);
   useEffect(() => { if (replayTs == null) return setReplay(null); const t = setTimeout(() => fetch("/api/replay?ts=" + replayTs).then(r => r.json()).then(setReplay).catch(() => {}), 100); return () => clearTimeout(t); }, [replayTs]);
   useEffect(() => {
     if (!playing) return;
@@ -341,10 +437,7 @@ function App() {
     return Object.fromEntries(replay.vehicles.map(v => [v.deviceId, { explanation: [], violations: [], tempLevel: 0, zonesInside: [], forecast: null, ...v }]));
   }, [inReplay, replay, liveVehicles]);
   const incidents = inReplay ? replay.incidents : liveIncidents;
-  const horizonMin = tl ? Math.round(tl.horizon_s / 6) / 10 : 10;
-
   const list = useMemo(() => Object.values(vehicles).sort((a, b) => b.riskScore - a.riskScore), [vehicles]);
-  const soon = useMemo(() => inReplay ? [] : upcoming(vehicles, horizonMin), [vehicles, inReplay, horizonMin]);
   const shown = incidents.filter(i => filter === "all" ? i.severity !== "info" : i.type === filter);
   const counts = summary ? summary.incidentsLastHour : {};
   const n = t => Object.values(counts[t] || {}).reduce((a, b) => a + b, 0);
@@ -352,13 +445,16 @@ function App() {
   const avgLevel = avg == null ? "low" : levelOf(avg);
   const sel = selected ? vehicles[selected] : null;
   const hour = [["Speeding", "overspeed"], ["Zone violations", "geofence"], ["Engine heat", "engine_temp"], ["Hard braking", "harsh_braking"]];
+  const tabBtn = (id, label) => <button onClick={() => setTab(id)} className={"px-4 py-1.5 rounded-full text-[13px] " + (tab === id ? "bg-stone-900 text-white" : "text-stone-600 hover:bg-stone-100")}>{label}</button>;
 
   return (<div className="max-w-[1280px] mx-auto px-5 py-6 space-y-5">
-    <header className="flex items-center justify-between">
+    <header className="flex items-center justify-between gap-4">
       <div className="flex items-center gap-2.5"><div className="w-7 h-7 rounded-lg bg-stone-900 text-white text-xs font-semibold flex items-center justify-center">FG</div><span className="font-semibold">Fleet Guardian</span></div>
-      <div className="flex items-center gap-2 text-[13px] muted"><span className={"w-2 h-2 rounded-full " + (live ? "bg-emerald-500" : "bg-red-500")}></span>{inReplay ? "Replay" : live ? "Live" : "Reconnecting…"}</div>
+      <nav className="flex items-center gap-1 p-1 rounded-full bg-white border border-stone-200">{tabBtn("live", "Live")}{tabBtn("forecast", "Forecast")}</nav>
+      <div className="flex items-center gap-2 text-[13px] muted w-24 justify-end"><span className={"w-2 h-2 rounded-full " + (live ? "bg-emerald-500" : "bg-red-500")}></span>{inReplay ? "Replay" : live ? "Live" : "Reconnecting…"}</div>
     </header>
 
+    {tab === "forecast" ? <ForecastTab vehicles={liveVehicles} acc={acc} hist={hist} sel={fcSel} setSelected={setSelected} horizonMin={horizonMin} replayTs={replayTs} replay={replay} summary={summary} /> : <>
     <section className="panel grid grid-cols-2 md:grid-cols-4 divide-x divide-stone-200">
       <Stat label="Vehicles" value={summary ? summary.totalVehicles : "–"} hint="in your fleet" />
       <Stat label="On the road" value={summary ? summary.activeVehicles : "–"} hint="reporting right now" />
@@ -369,27 +465,18 @@ function App() {
     <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
       <div className={"panel lg:col-span-2 h-[580px] flex flex-col overflow-hidden " + (inReplay ? "replay" : "")}>
         <div className="flex-1 min-h-0 p-1.5"><FleetMap vehicles={vehicles} zones={zones} stations={stations} selected={selected} onSelect={setSelected} trail={!inReplay && detail && detail.trail} /></div>
-        <TimeMachine tl={tl} replayTs={replayTs} setReplayTs={setReplayTs} playing={playing} setPlaying={setPlaying} acc={acc} horizonMin={horizonMin} />
+        <TimeMachine tl={tl} replayTs={replayTs} setReplayTs={setReplayTs} playing={playing} setPlaying={setPlaying} />
       </div>
       <div className={"panel h-[580px] overflow-auto " + (inReplay ? "replay" : "")}>
-        {sel ? <Detail v={sel} detail={detail} hist={hist} limits={summary && summary.limits} onBack={() => setSelected(null)} now={now} replayTs={replayTs} horizonMin={horizonMin} /> :
+        {sel ? <Detail v={sel} detail={detail} limits={summary && summary.limits} onBack={() => setSelected(null)} now={now} /> :
           <div className="p-5">
-            {inReplay && <div className="rounded-xl p-3 mb-4 text-[13px]" style={{ background: "#eef2ff", color: INDIGO }}>Replaying <b>{clock(replayTs)}</b>. Select a vehicle to compare what we predicted with what happened.</div>}
-            {!inReplay && <div className="mb-5">
-              <div className="text-[13px] font-medium">Coming up</div>
-              <div className="text-xs muted mb-2">Predicted for the next {horizonMin} min</div>
-              {soon.length === 0 ? <div className="text-sm muted py-2">Nothing is predicted to go wrong. All clear.</div> :
-                <div className="space-y-1">{soon.slice(0, 6).map((s, i) => (
-                  <div key={s.v.deviceId + s.kind + i} onClick={() => setSelected(s.v.deviceId)} className="flex items-start gap-2.5 py-1.5 px-2 -mx-2 rounded-lg cursor-pointer hover:bg-stone-50">
-                    <span className="mt-1.5 w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: TONE[s.tone] }}></span>
-                    <div className="text-[13px] leading-snug"><span className="font-medium">{s.v.deviceId}</span> <span className="text-stone-600">{s.text}</span></div></div>))}</div>}
-            </div>}
+            {inReplay && <div className="rounded-xl p-3 mb-4 text-[13px]" style={{ background: "#eef2ff", color: INDIGO }}>Replaying <b>{clock(replayTs)}</b>. Open the Forecast tab to compare what we predicted with what happened.</div>}
             <div className="text-[13px] font-medium">Vehicles</div>
-            <div className="text-xs muted mb-3">Highest risk first. The arrow shows the {horizonMin}-min forecast.</div>
-            <div className="divide-y divide-stone-100">{list.map(v => { const st = status(v); const pred = v.forecast ? v.forecast.risk.risk_pred : (v.logged ? v.logged.risk_pred : null); return (
+            <div className="text-xs muted mb-3">Highest risk first. Select one for details.</div>
+            <div className="divide-y divide-stone-100">{list.map(v => { const st = status(v); return (
               <div key={v.deviceId} onClick={() => setSelected(v.deviceId)} className="flex items-center justify-between py-2.5 cursor-pointer hover:bg-stone-50 -mx-2 px-2 rounded-lg">
                 <div><div className="text-sm font-medium">{v.deviceId}</div><div className="text-xs" style={{ color: TONE[st.tone] }}>{v.replay ? Math.round(v.speed) + " km/h" : st.text}</div></div>
-                <div className="flex items-center gap-3">{!v.replay && <span className="text-xs muted tabular-nums">{Math.round(v.speed)} km/h</span>}<Trend now={v.riskScore} pred={pred} title={"Forecast risk in " + horizonMin + " min"} /><Pill level={v.riskLevel} score={v.riskScore} /></div></div>); })}</div>
+                <div className="flex items-center gap-3">{!v.replay && <span className="text-xs muted tabular-nums text-right">{Math.round(v.speed)}<span className="opacity-60">/{Math.round(v.speedLimit || 0)}</span> km/h</span>}<Pill level={v.riskLevel} score={v.riskScore} /></div></div>); })}</div>
           </div>}
       </div>
     </section>
@@ -409,8 +496,8 @@ function App() {
             <span className="text-sm flex-1">{say(i)}</span>
             <span className="text-xs muted whitespace-nowrap">{inReplay ? clock(i.ts) : ago(i.ts, now)}</span></div>))}
       </div>
-    </section>
-    <footer className="text-center text-xs muted pb-2">Powered by Condense{summary ? " · source: " + summary.source : ""}</footer>
+    </section></>}
+    <footer className="text-center text-xs muted pb-2">Powered by Condense{summary ? " · source: " + summary.source : ""} · Road data © OpenStreetMap contributors</footer>
   </div>);
 }
 ReactDOM.createRoot(document.getElementById("root")).render(<App />);

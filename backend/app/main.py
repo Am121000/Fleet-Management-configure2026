@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from .config import Settings
 from .engine import FleetEngine, ValidationError, normalize, risk_level
 from .forecast import load_stations
+from .roads import load_roads
 from .geofence import load_zones
 from .simulator import build_fleet, tick
 from .store import Store, accuracy, pair_forecasts, temp_eta_accuracy
@@ -50,7 +51,8 @@ class App:
         self.s = settings
         self.zones = load_zones(settings.zones_file)
         self.stations = load_stations(settings.stations_file)
-        self.engine = FleetEngine(settings.risk, self.zones, settings.forecast, self.stations)
+        self.roads = None if settings.roads_file == "none" else load_roads(settings.roads_file)
+        self.engine = FleetEngine(settings.risk, self.zones, settings.forecast, self.stations, self.roads)
         self.last_log: dict = {}
         self.store = Store(settings.db_path)
         self.hub = Hub()
@@ -109,11 +111,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         tasks = []
         if settings.source == "sim":
-            fleet = build_fleet(settings.sim_vehicles, settings.sim_seed)
+            fleet = build_fleet(settings.sim_vehicles, settings.sim_seed, core.roads)
 
             async def sim_loop():
                 while True:
-                    for raw in tick(fleet, settings.sim_interval_s):
+                    for raw in tick(fleet, settings.sim_interval_s, settings.sim_scale):
                         await core.handle(raw)
                     await asyncio.sleep(settings.sim_interval_s)
             tasks.append(asyncio.create_task(sim_loop()))
