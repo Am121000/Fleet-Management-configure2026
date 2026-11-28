@@ -15,10 +15,11 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import Settings
-from .engine import FleetEngine, ValidationError, normalize
+from .engine import FleetEngine, ValidationError, normalize, risk_level
+from .forecast import load_stations
 from .geofence import load_zones
 from .simulator import build_fleet, tick
-from .store import Store
+from .store import Store, accuracy, pair_forecasts, temp_eta_accuracy
 
 log = logging.getLogger("fleet")
 logging.basicConfig(level=logging.INFO)
@@ -48,7 +49,9 @@ class App:
     def __init__(self, settings: Settings):
         self.s = settings
         self.zones = load_zones(settings.zones_file)
-        self.engine = FleetEngine(settings.risk, self.zones)
+        self.stations = load_stations(settings.stations_file)
+        self.engine = FleetEngine(settings.risk, self.zones, settings.forecast, self.stations)
+        self.last_log: dict = {}
         self.store = Store(settings.db_path)
         self.hub = Hub()
         self.stats = {"received": 0, "rejected": 0, "started": time.time()}
@@ -65,6 +68,11 @@ class App:
             return None
         self.stats["received"] += 1
         self.store.add_telemetry(ev, vehicle["riskScore"])
+        fc = vehicle.get("forecast")
+        if fc and ev["ts"] - self.last_log.get(ev["deviceId"], -1e9) >= self.s.forecast.log_every_s:
+            self.last_log[ev["deviceId"]] = ev["ts"]
+            self.store.add_forecast(ev["deviceId"], ev["ts"], vehicle["riskScore"], fc["risk"]["risk_pred"], ev["temp"],
+                                    fc["temp"].get("etaCritical_s"), ev["fuel"], (fc["fuel"] or {}).get("minutes_left"))
         await self.hub.broadcast({"type": "vehicle", "data": vehicle})
         for inc in incidents:
             inc["id"] = self.store.add_incident(inc)
@@ -164,6 +172,41 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.get("/api/zones")
     def zones():
         return [z.raw for z in core.zones]
+
+    @app.get("/api/stations")
+    def stations():
+        return core.stations
+
+    @app.get("/api/timeline")
+    def timeline():
+        t = core.store.timeline() or {"start": None, "end": None}
+        return {**t, "horizon_s": settings.forecast.horizon_s}
+
+    @app.get("/api/replay")
+    def replay(ts: float):
+        """Fleet as it was at `ts` (time machine), with the forecast we had made at that moment."""
+        data = core.store.replay(ts, list(core.engine.vehicles))
+        for v in data["vehicles"]:
+            v["riskLevel"] = risk_level(v["riskScore"] or 0)
+            v["overspeeding"] = v["speed"] > settings.risk.speed_limit_kmh
+            v["replay"] = True
+        return data
+
+    @app.get("/api/vehicles/{device}/history")
+    def history(device: str, minutes: float = 30):
+        rows = core.store.forecast_rows(device=device)
+        paired = pair_forecasts(rows, settings.forecast.horizon_s)
+        if paired:
+            cut = paired[-1]["ts"] - minutes * 60
+            paired = [r for r in paired if r["ts"] >= cut]
+        return {"horizon_s": settings.forecast.horizon_s, "series": paired, **accuracy(paired)}
+
+    @app.get("/api/accuracy")
+    def forecast_accuracy():
+        rows = core.store.forecast_rows()
+        paired = pair_forecasts(rows, settings.forecast.horizon_s)
+        return {"horizon_s": settings.forecast.horizon_s, **accuracy(paired),
+                "overheat": temp_eta_accuracy(rows, settings.risk.temp_critical_c)}
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket):

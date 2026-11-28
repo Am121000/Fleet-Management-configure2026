@@ -16,7 +16,9 @@ harsh-braking detection, and an **explainable 0-100 risk score per vehicle**.
 | Condense **HTTP output -> `/api/ingest`** | Endpoint implemented and tested; **connector not deployed yet** |
 | Condense **Kafka consumer** (`SOURCE=kafka`) | Implemented, **not tested against a live cluster** (no credentials yet) |
 | Condense Simulator / Geofence / Alerts / Split deployment | **Not done** - needs console access (see below) |
-| P1 / P2 (NL explanations, recommendations, predictive maintenance, route deviation) | Not started |
+| Forecasting: time-to-overheat, fuel range and refuel planning, 10-min risk forecast | Done, unit-tested and backtested (see below) |
+| Time machine: replay history and compare forecast vs what happened | Done, verified in a browser |
+| Natural-language incident explanations, route deviation, congestion forecast | Not started |
 
 ## Architecture
 
@@ -79,6 +81,37 @@ Docker: `docker build -t fleet-guardian . && docker run -p 8000:8000 -v fg-data:
    output schemas are not documented, so the app does its own geofencing and alerting instead.
    Each deployed component counts toward your services-per-environment allowance.
 
+## Forecasting and the time machine
+
+All forecasters are **streaming and incremental**: state updates on every event, no batch training, pure Python.
+
+| Forecast | Method |
+|---|---|
+| Time to overheat | Rolling least-squares trend over the last 90 s; alerts only when the slope is at least 3 standard errors from zero and at least 0.5 C/min, and the 110 C ETA is under 15 min |
+| Fuel and refuel | Burn per minute and per km over a rolling 3 min window gives minutes left and range; nearest station from `STATIONS_FILE` (defaults to 5 Bengaluru stations) |
+| Risk in 10 min | Known decay (incidents leaving the 30 min window) plus expected new incidents from exponentially decayed per-signal rates, **shrunk toward the fleet average** (partial pooling, `POOL_STRENGTH`), capped by the same per-signal caps as the live score |
+
+Forecast snapshots are logged every 10 s, so the dashboard's time machine can replay the fleet at any past moment and show
+what we predicted then against what actually happened. `GET /api/accuracy` scores the forecasts live.
+
+**Backtest** (`./run.sh` venv, then `backend/.venv/bin/python backend/scripts/backtest.py --minutes 90`): simulator in fast-forward through
+the real engine, scored after the 30 min warm-up. Three seeds, 20 vehicles, 10 min horizon:
+
+| Metric | Forecast | "Assume no change" |
+|---|---|---|
+| Risk, mean absolute error | 4.7 to 5.3 pts | 5.8 to 7.1 pts |
+| Risk, RMSE | 8.7 to 9.0 | 11.4 to 11.9 |
+| Overheat alerts that came true | 85 to 88% | n/a |
+| Overheat ETA timing error | about 2.5 min | n/a |
+
+Honest caveats: this is **synthetic data** whose incidents are random, so the risk gain mostly comes from modelling decay and
+repeat-incident penalties, and pooling helps because simulated vehicles are statistically identical. A first version without
+pooling was 19 to 31% *worse* than "no change"; the backtest is how we found and fixed that. Real fleets with persistent driver
+habits should use a lower `POOL_STRENGTH`. Overheat ETAs far in the future are less accurate than near ones. Shorter live runs
+look worse than the backtest because risk is still accumulating from zero.
+
+Demo tip: `FORECAST_HORIZON_S=120 ./run.sh` shows the forecast-vs-actual chart within a couple of minutes.
+
 ## Risk scoring (see `backend/app/config.py`)
 
 Incidents are episodes (a 40-event overspeed is one incident). Only episodes in the last 30 minutes count.
@@ -106,12 +139,14 @@ Set `ZONES_FILE` to a JSON list. `kind` is `restricted` (entering is a violation
 ## API
 
 `POST /api/ingest`, `GET /api/health`, `/api/summary`, `/api/vehicles`, `/api/vehicles/{id}`,
-`/api/incidents?severity=&type=&device=&limit=`, `/api/zones`, `WS /ws`.
+`/api/incidents?severity=&type=&device=&limit=`, `/api/zones`, `/api/stations`, `/api/timeline`, `/api/replay?ts=`,
+`/api/vehicles/{id}/history`, `/api/accuracy`, `WS /ws`.
 
 ## Layout
 
 ```
-backend/app/   config.py geofence.py engine.py store.py simulator.py kafka_input.py main.py
-backend/tests/ test_engine.py test_api.py
+backend/app/   config.py geofence.py engine.py forecast.py store.py simulator.py kafka_input.py main.py
+backend/tests/ test_engine.py test_api.py test_kafka_input.py test_forecast.py
+backend/scripts/ check_kafka.py backtest.py
 frontend/index.html
 ```

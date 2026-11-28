@@ -41,6 +41,21 @@ class RiskConfig:
 
 
 @dataclass
+class ForecastConfig:
+    """Streaming forecasters: no batch training, state updates on every event."""
+    horizon_s: float = field(default_factory=lambda: _f("FORECAST_HORIZON_S", 600))
+    temp_window_s: float = 90          # rolling window for the engine-temperature trend fit
+    temp_min_rate_c_per_min: float = 0.5
+    temp_min_significance: float = 3.0  # slope must be >= 3 standard errors from zero
+    temp_eta_max_s: float = 900         # only warn about overheating within 15 minutes
+    rate_tau_s: float = 900             # decay time constant for incident-rate estimates
+    pool_strength: float = field(default_factory=lambda: _f("POOL_STRENGTH", 3.0))  # pseudo-observations of the fleet rate
+    fuel_window_s: float = 180
+    fuel_low_pct: float = field(default_factory=lambda: _f("FUEL_LOW_PCT", 25))
+    log_every_s: float = 10             # forecast snapshots kept for replay and backtesting
+
+
+@dataclass
 class Settings:
     source: str = field(default_factory=lambda: os.getenv("SOURCE", "sim"))  # sim | kafka | http
     db_path: str = field(default_factory=lambda: os.getenv("DB_PATH", "fleet.db"))
@@ -64,3 +79,5 @@ class Settings:
         "offset_reset": os.getenv("KAFKA_OFFSET_RESET", "latest"),
     })
     risk: RiskConfig = field(default_factory=RiskConfig)
+    forecast: ForecastConfig = field(default_factory=ForecastConfig)
+    stations_file: str = field(default_factory=lambda: os.getenv("STATIONS_FILE", ""))

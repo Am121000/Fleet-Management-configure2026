@@ -8,7 +8,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-from .config import RiskConfig
+from .config import ForecastConfig, RiskConfig
+from .forecast import FleetForecaster
 from .geofence import GeofenceTracker, Zone
 
 
@@ -80,9 +81,11 @@ class VehicleState:
 
 
 class FleetEngine:
-    def __init__(self, cfg: RiskConfig, zones: List[Zone]):
+    def __init__(self, cfg: RiskConfig, zones: List[Zone], fcfg: Optional[ForecastConfig] = None,
+                 stations: Optional[List[dict]] = None):
         self.cfg = cfg
         self.zones = zones
+        self.fc = FleetForecaster(fcfg or ForecastConfig(), cfg, stations)
         self.geo = GeofenceTracker(zones)
         self.vehicles: Dict[str, VehicleState] = {}
 
@@ -219,6 +222,7 @@ class FleetEngine:
         vs.score, vs.explanation = self.score(vs, ts)
         for inc in incidents:
             inc["score_after"] = vs.score
+        self.fc.vehicle(dev).update(ev, incidents)
         return self.snapshot(vs), incidents
 
     def snapshot(self, vs: VehicleState) -> dict:
@@ -230,4 +234,7 @@ class FleetEngine:
             "explanation": vs.explanation, "zonesInside": vs.zones_inside,
             "tempLevel": vs.temp_level, "overspeeding": vs.overspeed is not None,
             "violations": [e["zone_name"] for e in vs.geo_open.values()],
+            "forecast": self.fc.predict(
+                vs.device, ev["ts"], vs.score, lambda t: self.score(vs, t),
+                lambda t: sum(1 for e in vs.episodes if t - e["ts"] <= self.cfg.window_s)) if ev else None,
         }

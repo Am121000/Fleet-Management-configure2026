@@ -24,8 +24,10 @@ class SimVehicle:
         self.lon = CENTER[1] + (dist * math.sin(ang)) / (111000.0 * math.cos(math.radians(CENTER[0])))
         self.heading = rng.uniform(0, 360)
         self.speed = rng.uniform(25, 55)
-        self.temp = rng.uniform(84, 94)
+        self.temp = 90.0 + rng.uniform(-1.0, 1.0)   # start at operating temperature (no warm-up transient)
         self.fuel = rng.uniform(40, 95)
+        if idx == 3: self.fuel = 15.0      # low-fuel demo vehicles
+        if idx == 4: self.fuel = 21.0
         self.target = SCENARIO_TARGETS.get(idx)
         self.burst = 0
         self.heat = 0
@@ -41,25 +43,27 @@ class SimVehicle:
             if act == "overspeed":
                 self.burst = 12
             elif act == "heat":
-                self.heat = 25
+                self.heat = 260
             elif act == "brake":
                 self.speed = 85
         if self.burst == 0 and r.random() < 0.003:
             self.burst = r.randint(6, 14)
         if self.heat == 0 and r.random() < 0.0012:
-            self.heat = r.randint(15, 30)
+            self.heat = r.randint(150, 260)
         if r.random() < 0.0015 and self.speed > 60:
             self.speed = max(5, self.speed - r.uniform(30, 55))   # harsh braking
         target = r.uniform(95, 118) if self.burst > 0 else r.uniform(30, 60)
         self.burst = max(0, self.burst - 1)
         delta = (target - self.speed) * 0.35 + r.uniform(-3, 3)
         self.speed = max(0.0, self.speed + max(-9.0, delta))   # gentle slowdowns; harsh braking is its own event
-        if self.heat > 0:
-            self.temp += r.uniform(1.0, 2.2)
+        if self.heat > 0:                       # gradual overheating, a few degrees per minute
+            self.temp += r.uniform(0.10, 0.16)
             self.heat -= 1
         else:
-            self.temp += (r.uniform(86, 94) - self.temp) * 0.2
-        self.fuel = max(0.0, self.fuel - 0.01)
+            self.temp += (90.0 - self.temp) * 0.03 + r.uniform(-0.4, 0.4)
+        self.fuel -= 0.004 + 0.00022 * self.speed    # idle burn + speed-dependent burn
+        if self.fuel < 2.0:
+            self.fuel = 90.0                         # visited a station
 
         if self.target:
             d_lat, d_lon = self.target[0] - self.lat, self.target[1] - self.lon
@@ -79,7 +83,7 @@ class SimVehicle:
             "deviceId": self.id,
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "latitude": round(self.lat, 6), "longitude": round(self.lon, 6),
-            "speed": round(self.speed, 1), "fuelLevel": round(self.fuel, 1),
+            "speed": round(self.speed, 1), "fuelLevel": round(self.fuel, 2),
             "engineTemperature": round(self.temp, 1), "ignition": True,
         }
 
