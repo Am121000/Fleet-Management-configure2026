@@ -20,11 +20,12 @@ PY="$BACKEND/.venv/bin/python"
 
 # Install/refresh dependencies whenever the requirements files change (or the last install failed).
 STAMP="$BACKEND/.venv/.requirements.sha"
-WANT="$(cat "$ROOT/requirements.txt" "$ROOT/requirements-dev.txt" | shasum | cut -d' ' -f1)"
+WANT="$("$PY" -c 'import hashlib,sys; print(hashlib.sha1(b"".join(open(f,"rb").read() for f in sys.argv[1:])).hexdigest())' "$ROOT/requirements.txt" "$ROOT/requirements-dev.txt")"
 if [ ! -f "$STAMP" ] || [ "$(cat "$STAMP")" != "$WANT" ]; then
-  echo "Installing dependencies..."
-  "$PY" -m pip install --upgrade pip -q
-  "$PY" -m pip install -r "$ROOT/requirements-dev.txt"
+  echo "Installing dependencies (slow networks: this retries; Ctrl-C and re-run is safe)..."
+  # Only mark as installed after pip succeeds, so an interrupted install is retried next run.
+  "$PY" -m pip install --disable-pip-version-check --default-timeout 60 --retries 8 \
+    -r "$ROOT/requirements-dev.txt"
   echo "$WANT" > "$STAMP"
 fi
 
